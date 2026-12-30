@@ -1,0 +1,5 @@
+#include "resource.h"
+
+IDI_APPICON  ICON   "../assets/oel.ico"
+IDR_BG_PNG   RCDATA "../assets/pic1.png"
+IDR_LOGO_SVG RCDATA "../assets/logo.svg"

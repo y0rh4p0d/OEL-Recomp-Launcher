@@ -1,0 +1,23 @@
+# Build outputs
+build/
+out/
+*.exe
+*.obj
+*.o
+*.res
+*.pdb
+*.ilk
+*.exp
+*.lib
+
+# Local runtime config / backups
+launcher.ini
+*.bak
+*.tmp
+
+# IDE / OS files
+.vs/
+.vscode/
+.idea/
+Thumbs.db
+Desktop.ini
