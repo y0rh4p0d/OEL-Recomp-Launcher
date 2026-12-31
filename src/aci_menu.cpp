@@ -168,7 +168,7 @@ void show_toast(const std::wstring& msg, bool err = false, DWORD ms = 3600) {
     g.toast = msg;
     g.toast_is_err = err;
     g.toast_until = GetTickCount() + ms;
-    if (g.hwnd) InvalidateRect(g.hwnd, nullptr, FALSE);
+    oel::request_redraw();
 }
 
 void cancel_inline_edit() {
@@ -650,18 +650,24 @@ void commit_inline_edit() {
             }
         }
     }
-    InvalidateRect(g.hwnd, nullptr, FALSE);
+    oel::request_redraw();
 }
 
 void draw_bullet_icon(Graphics& gr, float x, float y, float sz, const Color& col) {
-    Pen p(col, std::max(1.0f, sz * 0.11f));
-    gr.DrawRectangle(&p, x, y, sz, sz);
-    PointF tri[3] = {
-        PointF(x + sz * 0.30f, y + sz * 0.22f),
-        PointF(x + sz * 0.78f, y + sz * 0.50f),
-        PointF(x + sz * 0.30f, y + sz * 0.78f),
+    float sw = std::max(1.1f, sz * 0.10f);
+    Pen box_p(col, sw);
+    gr.DrawRectangle(&box_p, x, y, sz, sz);
+
+    Pen chev_p(col, std::max(1.1f, sz * 0.11f));
+    chev_p.SetLineJoin(LineJoinMiter);
+    chev_p.SetStartCap(LineCapSquare);
+    chev_p.SetEndCap(LineCapSquare);
+    PointF chev[3] = {
+        PointF(x + sz * 0.20f, y + sz * 0.20f),
+        PointF(x + sz * 0.58f, y + sz * 0.50f),
+        PointF(x + sz * 0.20f, y + sz * 0.80f),
     };
-    gr.DrawPolygon(&p, tri, 3);
+    gr.DrawLines(&chev_p, chev, 3);
 }
 
 void draw_triangle(Graphics& gr, float cx, float cy, float sz, bool right, const Color& col) {
@@ -806,7 +812,7 @@ void trigger_row_action(int ri) {
         if (init == L"（空/离线）" || init == L"（未设置）" || init == L"（自动）") init.clear();
         start_inline_edit(ri, tr, init, row.kind == RowKind::Password);
     }
-    InvalidateRect(g.hwnd, nullptr, FALSE);
+    oel::request_redraw();
 }
 
 } // namespace
@@ -837,19 +843,19 @@ void open(int page) {
     g.sel = 0;
     g.scroll = 0;
     refresh_cached_status();
-    if (g.hwnd) InvalidateRect(g.hwnd, nullptr, FALSE);
+    oel::request_redraw();
 }
 
 void close() {
     cancel_inline_edit();
     g.sub = SubView::None;
     g.open = false;
-    if (g.hwnd) InvalidateRect(g.hwnd, nullptr, FALSE);
+    oel::request_redraw();
 }
 
 void refresh_status() {
     refresh_cached_status();
-    if (g.open && g.hwnd) InvalidateRect(g.hwnd, nullptr, FALSE);
+    if (g.open) oel::request_redraw();
 }
 
 void paint(Graphics& gr, int win_w, int win_h) {
@@ -1075,7 +1081,7 @@ bool on_mouse_move(int x, int y) {
             if (g.sub_row_rects[i].Contains(fx, fy)) {
                 if (g.sub_sel != g.sub_visible_indices[i]) {
                     g.sub_sel = g.sub_visible_indices[i];
-                    InvalidateRect(g.hwnd, nullptr, FALSE);
+                    oel::request_redraw();
                 }
                 break;
             }
@@ -1086,7 +1092,7 @@ bool on_mouse_move(int x, int y) {
         if (g.row_rects[i].Contains(fx, fy)) {
             if (g.sel != g.visible_row_indices[i]) {
                 g.sel = g.visible_row_indices[i];
-                InvalidateRect(g.hwnd, nullptr, FALSE);
+                oel::request_redraw();
             }
             break;
         }
@@ -1108,7 +1114,7 @@ bool on_mouse_down(int x, int y) {
     if (g.sub != SubView::None) {
         if (g.rc_sub_close.Contains(fx, fy)) {
             g.sub = SubView::None;
-            InvalidateRect(g.hwnd, nullptr, FALSE);
+            oel::request_redraw();
             return true;
         }
         return true;
@@ -1118,13 +1124,13 @@ bool on_mouse_down(int x, int y) {
     if (g.rc_prev_page.Contains(fx, fy)) {
         g.page = (g.page + (int)g.pages.size() - 1) % (int)g.pages.size();
         g.sel = 0; g.scroll = 0;
-        InvalidateRect(g.hwnd, nullptr, FALSE);
+        oel::request_redraw();
         return true;
     }
     if (g.rc_next_page.Contains(fx, fy)) {
         g.page = (g.page + 1) % (int)g.pages.size();
         g.sel = 0; g.scroll = 0;
-        InvalidateRect(g.hwnd, nullptr, FALSE);
+        oel::request_redraw();
         return true;
     }
 
@@ -1134,7 +1140,7 @@ bool on_mouse_down(int x, int y) {
         RectF pr(dot_x + 4.0f * g.s, dot_y + 6.0f * g.s + i * 32.0f * g.s, 160.0f * g.s, 28.0f * g.s);
         if (pr.Contains(fx, fy)) {
             g.page = i; g.sel = 0; g.scroll = 0;
-            InvalidateRect(g.hwnd, nullptr, FALSE);
+            oel::request_redraw();
             return true;
         }
     }
@@ -1146,13 +1152,13 @@ bool on_mouse_down(int x, int y) {
             auto& row = g.pages[(size_t)g.page].rows[(size_t)ri];
             if (row.step && g.row_left_arrows[i].Contains(fx, fy)) {
                 row.step(-1);
-                InvalidateRect(g.hwnd, nullptr, FALSE);
+                oel::request_redraw();
             } else if (row.step && g.row_right_arrows[i].Contains(fx, fy)) {
                 row.step(1);
-                InvalidateRect(g.hwnd, nullptr, FALSE);
+                oel::request_redraw();
             } else if (row.kind == RowKind::Cycle && row.step) {
                 row.step(1);
-                InvalidateRect(g.hwnd, nullptr, FALSE);
+                oel::request_redraw();
             } else {
                 trigger_row_action(ri);
             }
@@ -1171,7 +1177,7 @@ bool on_mouse_wheel(int x, int y, int delta) {
     int dir = (delta > 0) ? 1 : -1;
     if (g.sub != SubView::None) {
         g.sub_scroll = std::max(0, g.sub_scroll + (delta > 0 ? -2 : 2));
-        InvalidateRect(g.hwnd, nullptr, FALSE);
+        oel::request_redraw();
         return true;
     }
 
@@ -1183,7 +1189,7 @@ bool on_mouse_wheel(int x, int y, int delta) {
         int pdir = (delta > 0) ? -1 : 1;
         g.page = (g.page + pdir + (int)g.pages.size()) % (int)g.pages.size();
         g.sel = 0; g.scroll = 0;
-        InvalidateRect(g.hwnd, nullptr, FALSE);
+        oel::request_redraw();
         return true;
     }
 
@@ -1199,7 +1205,7 @@ bool on_mouse_wheel(int x, int y, int delta) {
             bool in_val_col = (fx >= rr.X + rr.Width * 0.50f);
             if (row.step && (!scrollable || in_val_col)) {
                 row.step(dir);
-                InvalidateRect(g.hwnd, nullptr, FALSE);
+                oel::request_redraw();
                 return true;
             }
             break;
@@ -1211,7 +1217,7 @@ bool on_mouse_wheel(int x, int y, int delta) {
     } else if (g.sel >= 0 && (size_t)g.sel < rows.size() && rows[(size_t)g.sel].step) {
         rows[(size_t)g.sel].step(dir);
     }
-    InvalidateRect(g.hwnd, nullptr, FALSE);
+    oel::request_redraw();
     return true;
 }
 
@@ -1219,11 +1225,11 @@ bool on_key_down(WPARAM vk) {
     if (!g.open) return false;
     if (g.edit_ctrl) {
         if (vk == VK_RETURN) { commit_inline_edit(); return true; }
-        if (vk == VK_ESCAPE) { cancel_inline_edit(); InvalidateRect(g.hwnd, nullptr, FALSE); return true; }
+        if (vk == VK_ESCAPE) { cancel_inline_edit(); oel::request_redraw(); return true; }
         return false;
     }
     if (vk == VK_ESCAPE) {
-        if (g.sub != SubView::None) { g.sub = SubView::None; InvalidateRect(g.hwnd, nullptr, FALSE); }
+        if (g.sub != SubView::None) { g.sub = SubView::None; oel::request_redraw(); }
         else close();
         return true;
     }
@@ -1231,7 +1237,7 @@ bool on_key_down(WPARAM vk) {
         int total = (g.sub == SubView::TssList) ? (int)g.tss_items.size() : (int)g.verify_report.files.size();
         if (vk == VK_UP) { g.sub_sel = std::max(0, g.sub_sel - 1); if (g.sub_sel < g.sub_scroll) g.sub_scroll = g.sub_sel; }
         else if (vk == VK_DOWN) { g.sub_sel = std::min(std::max(0, total - 1), g.sub_sel + 1); }
-        InvalidateRect(g.hwnd, nullptr, FALSE);
+        oel::request_redraw();
         return true;
     }
 
@@ -1256,7 +1262,7 @@ bool on_key_down(WPARAM vk) {
     } else if (vk == VK_RETURN) {
         trigger_row_action(g.sel);
     }
-    InvalidateRect(g.hwnd, nullptr, FALSE);
+    oel::request_redraw();
     return true;
 }
 
@@ -1275,7 +1281,7 @@ bool on_ctlcolor_edit(HDC hdc, HWND ctrl, LRESULT& out_brush) {
 bool on_app_msg(UINT msg, WPARAM wp, LPARAM lp) {
     if (msg == WM_APP_VERIFY_PROGRESS) {
         g.verify_progress_txt = std::to_wstring((int)wp) + L"/" + std::to_wstring((int)lp);
-        if (g.open) InvalidateRect(g.hwnd, nullptr, FALSE);
+        if (g.open) oel::request_redraw();
         return true;
     }
     if (msg == WM_APP_VERIFY_DONE) {
@@ -1304,7 +1310,7 @@ bool on_app_msg(UINT msg, WPARAM wp, LPARAM lp) {
         int code = (int)lp;
         g.fw_ok = (code == 1);
         g.fw_state_txt = (code == 1) ? L"已放行" : (code == 0 ? L"待放行" : L"未知");
-        if (g.open) InvalidateRect(g.hwnd, nullptr, FALSE);
+        if (g.open) oel::request_redraw();
         return true;
     }
     return false;

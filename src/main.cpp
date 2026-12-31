@@ -25,6 +25,9 @@ using oel::IniFile;
 namespace {
 
 constexpr const wchar_t* MAIN_CLASS = L"OELRecompHomeWnd";
+constexpr UINT_PTR TIMER_FW_PREFLIGHT = 10;
+constexpr UINT_PTR TIMER_FRAME_CAP = 12;
+constexpr double TARGET_FRAME_MS = 1000.0 / 30.0; // 30 FPS launcher UI cap
 
 enum class HoverTarget { None, Play, Settings, Minimize, Close };
 
@@ -97,7 +100,12 @@ struct AppState {
     std::unique_ptr<FontFamily> home_ff;
     std::unique_ptr<Font> home_f_play;
     std::unique_ptr<Font> home_f_play_sm;
-    std::unique_ptr<Font> home_f_set;
+
+    // 30 FPS redraw limiter
+    LARGE_INTEGER qpc_freq{};
+    double last_paint_ms = -1000.0;
+    bool redraw_pending = false;
+    bool redraw_timer_active = false;
 
     int win_w = 1152;
     int win_h = 648;
@@ -122,13 +130,19 @@ struct AppState {
 
 AppState g_app;
 
+double now_ms() {
+    if (g_app.qpc_freq.QuadPart == 0) QueryPerformanceFrequency(&g_app.qpc_freq);
+    LARGE_INTEGER t{};
+    QueryPerformanceCounter(&t);
+    return (double)t.QuadPart * 1000.0 / (double)g_app.qpc_freq.QuadPart;
+}
+
 void ensure_home_fonts(float s) {
     if (g_app.home_ff && std::abs(s - g_app.home_font_scale) < 0.002f) return;
     g_app.home_font_scale = s;
     if (!g_app.home_ff) g_app.home_ff = std::make_unique<FontFamily>(L"Microsoft YaHei UI");
-    g_app.home_f_play    = std::make_unique<Font>(g_app.home_ff.get(), 16.5f * s, FontStyleBold, UnitPixel);
-    g_app.home_f_play_sm = std::make_unique<Font>(g_app.home_ff.get(), 13.0f * s, FontStyleBold, UnitPixel);
-    g_app.home_f_set     = std::make_unique<Font>(g_app.home_ff.get(), 15.5f * s, FontStyleBold, UnitPixel);
+    g_app.home_f_play    = std::make_unique<Font>(g_app.home_ff.get(), 22.0f * s, FontStyleBold, UnitPixel);
+    g_app.home_f_play_sm = std::make_unique<Font>(g_app.home_ff.get(), 15.5f * s, FontStyleBold, UnitPixel);
 }
 
 void load_embedded_bg() {
@@ -316,19 +330,16 @@ void ensure_render_cache() {
 void compute_layout() {
     float s = std::clamp(g_app.win_h / 648.0f, 0.72f, 1.55f);
 
-    float play_w = 236.0f * s;
-    float play_h = 48.0f * s;
-    float set_w = 136.0f * s;
-    float set_h = 48.0f * s;
-    float gap = 12.0f * s;
+    float btn_h = 67.5f * s;
+    float play_w = 269.0f * s;
+    float set_w = btn_h; // square gear-only settings button
+    float gap = 22.5f * s;
     float bx = 45.0f * s;
     float bottom_pad = 45.0f * s;
+    float by = g_app.win_h - bottom_pad - btn_h;
 
-    float play_y = g_app.win_h - bottom_pad - play_h;
-    float set_y = play_y - gap - set_h;
-
-    g_app.rc_settings = RectF(bx, set_y, set_w, set_h);
-    g_app.rc_play = RectF(bx, play_y, play_w, play_h);
+    g_app.rc_play = RectF(bx, by, play_w, btn_h);
+    g_app.rc_settings = RectF(bx + play_w + gap, by, set_w, btn_h);
 
     float icon_sz = 30.0f * s;
     float pad = 14.0f * s;
@@ -378,29 +389,47 @@ void apply_window_scale(bool center = true) {
     }
 }
 
-void draw_bullet_icon(Graphics& g, float x, float y, float sz, const Color& col) {
-    Pen p(col, std::max(1.1f, sz * 0.12f));
-    g.DrawRectangle(&p, x, y, sz, sz);
-    PointF tri[3] = {
-        PointF(x + sz * 0.30f, y + sz * 0.22f),
-        PointF(x + sz * 0.78f, y + sz * 0.50f),
-        PointF(x + sz * 0.30f, y + sz * 0.78f),
-    };
-    g.DrawPolygon(&p, tri, 3);
-}
-
 void draw_gear_icon(Graphics& g, float cx, float cy, float r, const Color& col) {
-    Pen pen(col, std::max(1.5f, r * 0.22f));
-    pen.SetLineCap(LineCapRound, LineCapRound, DashCapRound);
-    g.DrawEllipse(&pen, cx - r * 0.56f, cy - r * 0.56f, r * 1.12f, r * 1.12f);
-    for (int i = 0; i < 8; i++) {
-        double a = i * 3.14159265358979 / 4.0;
-        g.DrawLine(&pen, cx + (float)std::cos(a) * r * 0.72f, cy + (float)std::sin(a) * r * 0.72f,
-                   cx + (float)std::cos(a) * r * 1.0f, cy + (float)std::sin(a) * r * 1.0f);
+    // Solid mechanical cog silhouette with 8 trapezoidal teeth + punched circular axle bore
+    constexpr int TEETH = 8;
+    constexpr double PI = 3.14159265358979323846;
+    const float r_tip  = r * 1.00f;
+    const float r_base = r * 0.74f;
+    const float r_hole = r * 0.35f;
+
+    const double step = 2.0 * PI / TEETH;
+    const double half_base = step * 0.27;
+    const double half_tip  = step * 0.17;
+
+    std::vector<PointF> pts;
+    pts.reserve(TEETH * 7);
+    for (int i = 0; i < TEETH; i++) {
+        double a = -PI * 0.5 + i * step;
+        // Tooth left base -> left tip -> right tip -> right base
+        pts.push_back(PointF(cx + (float)(std::cos(a - half_base) * r_base), cy + (float)(std::sin(a - half_base) * r_base)));
+        pts.push_back(PointF(cx + (float)(std::cos(a - half_tip)  * r_tip),  cy + (float)(std::sin(a - half_tip)  * r_tip)));
+        pts.push_back(PointF(cx + (float)(std::cos(a + half_tip)  * r_tip),  cy + (float)(std::sin(a + half_tip)  * r_tip)));
+        pts.push_back(PointF(cx + (float)(std::cos(a + half_base) * r_base), cy + (float)(std::sin(a + half_base) * r_base)));
+        // Smooth circular valley to next tooth
+        double v0 = a + half_base;
+        double v1 = a + step - half_base;
+        for (int k = 1; k <= 3; k++) {
+            double va = v0 + (v1 - v0) * (k / 4.0);
+            pts.push_back(PointF(cx + (float)(std::cos(va) * r_base), cy + (float)(std::sin(va) * r_base)));
+        }
     }
+
+    GraphicsPath path(FillModeAlternate);
+    path.AddPolygon(pts.data(), (INT)pts.size());
+    path.StartFigure();
+    path.AddEllipse(cx - r_hole, cy - r_hole, r_hole * 2.0f, r_hole * 2.0f);
+
+    SolidBrush br(col);
+    g.FillPath(&br, &path);
 }
 
 void paint_home(HDC hdc) {
+    g_app.last_paint_ms = now_ms();
     ensure_render_cache();
     bool hud_open = oel::hud::is_open();
 
@@ -422,7 +451,7 @@ void paint_home(HDC hdc) {
         sf_c.SetAlignment(StringAlignmentCenter);
         sf_c.SetLineAlignment(StringAlignmentCenter);
 
-        // Floating ACI-style sharp HUD 「开始游戏」 button
+        // Floating ACI-style sharp HUD 「开始游戏」 button (text only, no icon)
         {
             RectF r = g_app.rc_play;
             if (g_app.press == HoverTarget::Play) r.Y += 1.0f;
@@ -441,20 +470,17 @@ void paint_home(HDC hdc) {
             }
             LinearGradientBrush br(PointF(r.X, r.Y), PointF(r.X, r.Y + r.Height), c1, c2);
             g.FillRectangle(&br, r);
-            Pen pen(bd, 1.2f);
+            Pen pen(bd, 1.3f);
             g.DrawRectangle(&pen, r);
-
-            float bsz = 12.5f * s;
-            draw_bullet_icon(g, r.X + 26.0f * s, r.Y + (r.Height - bsz) * 0.5f, bsz, Color(245, 226, 242, 255));
 
             std::wstring label = g_app.game_running ? L"游戏运行中"
                                : (g_app.launching && !g_app.status_text.empty() ? g_app.status_text : L"开始游戏");
             Font* f = (g_app.launching && label.size() > 5) ? g_app.home_f_play_sm.get() : g_app.home_f_play.get();
             SolidBrush tb(Color(255, 240, 248, 255));
-            g.DrawString(label.c_str(), -1, f, RectF(r.X + 20.0f * s, r.Y, r.Width - 20.0f * s, r.Height), &sf_c, &tb);
+            g.DrawString(label.c_str(), -1, f, r, &sf_c, &tb);
         }
 
-        // Floating ACI-style sharp HUD 「⚙ 设置」 button
+        // Floating ACI-style square gear-icon-only Settings button
         {
             RectF r = g_app.rc_settings;
             if (g_app.press == HoverTarget::Settings) r.Y += 1.0f;
@@ -464,14 +490,11 @@ void paint_home(HDC hdc) {
             bool hov = (g_app.hover == HoverTarget::Settings);
             SolidBrush bg(hov ? Color(238, 42, 118, 168) : Color(224, 14, 28, 46));
             g.FillRectangle(&bg, r);
-            Pen pen(hov ? Color(240, 186, 224, 255) : Color(210, 74, 118, 162), 1.2f);
+            Pen pen(hov ? Color(240, 186, 224, 255) : Color(210, 74, 118, 162), 1.3f);
             g.DrawRectangle(&pen, r);
 
-            float icon_r = 8.5f * s;
-            draw_gear_icon(g, r.X + 36.0f * s, r.Y + r.Height * 0.5f, icon_r, Color(245, 220, 236, 252));
-
-            SolidBrush tb(Color(255, 232, 242, 252));
-            g.DrawString(L"设置", -1, g_app.home_f_set.get(), RectF(r.X + 46.0f * s, r.Y, r.Width - 58.0f * s, r.Height), &sf_c, &tb);
+            float icon_r = r.Height * 0.27f;
+            draw_gear_icon(g, r.X + r.Width * 0.5f, r.Y + r.Height * 0.5f, icon_r, Color(245, 224, 238, 252));
         }
     }
 
@@ -528,7 +551,7 @@ void restore_offline_config() {
 
 void set_status(const std::wstring& s) {
     g_app.status_text = s;
-    if (g_app.hwnd) InvalidateRect(g_app.hwnd, nullptr, FALSE);
+    oel::request_redraw();
 }
 
 void start_launch_flow() {
@@ -613,11 +636,21 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         DWORD pref = 2; // DWMWCP_ROUND
         DwmSetWindowAttribute(hwnd, 33, &pref, sizeof(pref));
         oel::hud::init(hwnd, g_app.hInst, &g_app.settings);
-        SetTimer(hwnd, 10, 1800, nullptr); // one-shot background firewall preflight
+        SetTimer(hwnd, TIMER_FW_PREFLIGHT, 1800, nullptr); // one-shot background firewall preflight
         return 0;
     }
     case WM_TIMER:
-        if (wp == 10) { KillTimer(hwnd, 10); check_firewall_once(); }
+        if (wp == TIMER_FW_PREFLIGHT) {
+            KillTimer(hwnd, TIMER_FW_PREFLIGHT);
+            check_firewall_once();
+        } else if (wp == TIMER_FRAME_CAP) {
+            KillTimer(hwnd, TIMER_FRAME_CAP);
+            g_app.redraw_timer_active = false;
+            if (g_app.redraw_pending) {
+                g_app.redraw_pending = false;
+                InvalidateRect(hwnd, nullptr, FALSE);
+            }
+        }
         return 0;
     case WM_ERASEBKGND:
         return 1;
@@ -655,7 +688,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         HoverTarget ht = hit_test_chrome((float)x, (float)y);
         if (ht != g_app.hover) {
             g_app.hover = ht;
-            InvalidateRect(hwnd, nullptr, FALSE);
+            oel::request_redraw();
         }
         oel::hud::on_mouse_move(x, y);
         return 0;
@@ -664,7 +697,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         g_app.tracking_mouse = false;
         g_app.hover = HoverTarget::None;
         g_app.press = HoverTarget::None;
-        InvalidateRect(hwnd, nullptr, FALSE);
+        oel::request_redraw();
         return 0;
     case WM_MOUSEWHEEL: {
         POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
@@ -678,14 +711,14 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         if (ht == HoverTarget::Minimize || ht == HoverTarget::Close) {
             g_app.press = ht;
             SetCapture(hwnd);
-            InvalidateRect(hwnd, nullptr, FALSE);
+            oel::request_redraw();
             return 0;
         }
         if (oel::hud::on_mouse_down(x, y)) return 0;
         g_app.press = ht;
         if (g_app.press != HoverTarget::None) {
             SetCapture(hwnd);
-            InvalidateRect(hwnd, nullptr, FALSE);
+            oel::request_redraw();
         }
         return 0;
     }
@@ -704,7 +737,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
             return 0;
         }
         if (oel::hud::on_mouse_up(x, y)) return 0;
-        InvalidateRect(hwnd, nullptr, FALSE);
+        oel::request_redraw();
         if (released != HoverTarget::None && released == pressed) {
             if (released == HoverTarget::Play) start_launch_flow();
             else if (released == HoverTarget::Settings) oel::hud::open(0);
@@ -747,7 +780,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         g_app.game_running = false;
         restore_offline_config();
         oel::hud::refresh_status();
-        InvalidateRect(hwnd, nullptr, FALSE);
+        oel::request_redraw();
         return 0;
     case WM_APP_FW_DONE:
         if (oel::hud::on_app_msg(msg, wp, lp)) return 0;
@@ -769,6 +802,10 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         apply_window_scale(true);
         return 0;
     case WM_DESTROY:
+        if (g_app.redraw_timer_active) {
+            KillTimer(hwnd, TIMER_FRAME_CAP);
+            g_app.redraw_timer_active = false;
+        }
         oel::hud::shutdown();
         restore_offline_config();
         if (g_app.game_proc) { CloseHandle(g_app.game_proc); g_app.game_proc = nullptr; }
@@ -780,6 +817,30 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 }
 
 } // namespace
+
+namespace oel {
+
+void request_redraw() {
+    if (!g_app.hwnd) return;
+    double elapsed = now_ms() - g_app.last_paint_ms;
+    if (elapsed >= TARGET_FRAME_MS) {
+        if (g_app.redraw_timer_active) {
+            KillTimer(g_app.hwnd, TIMER_FRAME_CAP);
+            g_app.redraw_timer_active = false;
+        }
+        g_app.redraw_pending = false;
+        InvalidateRect(g_app.hwnd, nullptr, FALSE);
+    } else {
+        g_app.redraw_pending = true;
+        if (!g_app.redraw_timer_active) {
+            UINT wait_ms = std::max<UINT>(1, (UINT)std::ceil(TARGET_FRAME_MS - elapsed));
+            SetTimer(g_app.hwnd, TIMER_FRAME_CAP, wait_ms, nullptr);
+            g_app.redraw_timer_active = true;
+        }
+    }
+}
+
+} // namespace oel
 
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nCmdShow) {
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
@@ -833,7 +894,6 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nCmdShow) {
 
     g_app.home_f_play.reset();
     g_app.home_f_play_sm.reset();
-    g_app.home_f_set.reset();
     g_app.home_ff.reset();
     g_app.surf_back.destroy();
     g_app.surf_hud_bg.destroy();

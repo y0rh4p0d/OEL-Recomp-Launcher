@@ -4,6 +4,10 @@
 #include <gdiplus.h>
 #include "settings.hpp"
 
+namespace oel {
+void request_redraw();
+}
+
 namespace oel::hud {
 
 void init(HWND hwnd, HINSTANCE hInst, LauncherSettings* settings);
