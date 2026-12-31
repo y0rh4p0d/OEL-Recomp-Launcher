@@ -8,12 +8,13 @@
 
 #include <algorithm>
 #include <cmath>
+#include <cstdlib>
+#include <memory>
 #include <string>
 #include <thread>
 
 #include "aci_menu.hpp"
 #include "firewall.hpp"
-#include "n2n.hpp"
 #include "resource.h"
 #include "settings.hpp"
 #include "util.hpp"
@@ -27,6 +28,53 @@ constexpr const wchar_t* MAIN_CLASS = L"OELRecompHomeWnd";
 
 enum class HoverTarget { None, Play, Settings, Minimize, Close };
 
+struct DibSurface {
+    HDC dc = nullptr;
+    HBITMAP bmp = nullptr;
+    HBITMAP old_bmp = nullptr;
+    int w = 0;
+    int h = 0;
+
+    void destroy() {
+        if (dc && old_bmp) SelectObject(dc, old_bmp);
+        if (bmp) DeleteObject(bmp);
+        if (dc) DeleteDC(dc);
+        dc = nullptr;
+        bmp = nullptr;
+        old_bmp = nullptr;
+        w = 0;
+        h = 0;
+    }
+
+    bool create(int width, int height) {
+        if (dc && w == width && h == height) return true;
+        destroy();
+        HDC screen = GetDC(nullptr);
+        dc = CreateCompatibleDC(screen);
+        ReleaseDC(nullptr, screen);
+        if (!dc) return false;
+
+        BITMAPINFO bmi{};
+        bmi.bmiHeader.biSize = sizeof(BITMAPINFOHEADER);
+        bmi.bmiHeader.biWidth = width;
+        bmi.bmiHeader.biHeight = -height; // top-down DIB
+        bmi.bmiHeader.biPlanes = 1;
+        bmi.bmiHeader.biBitCount = 32;
+        bmi.bmiHeader.biCompression = BI_RGB;
+
+        void* bits = nullptr;
+        bmp = CreateDIBSection(dc, &bmi, DIB_RGB_COLORS, &bits, nullptr, 0);
+        if (!bmp) {
+            destroy();
+            return false;
+        }
+        old_bmp = (HBITMAP)SelectObject(dc, bmp);
+        w = width;
+        h = height;
+        return true;
+    }
+};
+
 struct AppState {
     HINSTANCE hInst = nullptr;
     HWND hwnd = nullptr;
@@ -37,6 +85,19 @@ struct AppState {
     float logo_vb_w = 1150.0f;
     float logo_vb_h = 269.0f;
     oel::LauncherSettings settings;
+
+    // Pre-baked GDI surfaces (rebuilt ONLY on scale change -> instant WM_PAINT!)
+    DibSurface surf_home_bg;
+    DibSurface surf_hud_bg;
+    DibSurface surf_back;
+    bool bg_cache_dirty = true;
+
+    // Cached Home fonts
+    float home_font_scale = -1.0f;
+    std::unique_ptr<FontFamily> home_ff;
+    std::unique_ptr<Font> home_f_play;
+    std::unique_ptr<Font> home_f_play_sm;
+    std::unique_ptr<Font> home_f_set;
 
     int win_w = 1152;
     int win_h = 648;
@@ -51,7 +112,6 @@ struct AppState {
 
     bool launching = false;
     bool game_running = false;
-    bool n2n_started_by_us = false;
     std::wstring status_text;
     HANDLE game_proc = nullptr;
 
@@ -61,6 +121,15 @@ struct AppState {
 };
 
 AppState g_app;
+
+void ensure_home_fonts(float s) {
+    if (g_app.home_ff && std::abs(s - g_app.home_font_scale) < 0.002f) return;
+    g_app.home_font_scale = s;
+    if (!g_app.home_ff) g_app.home_ff = std::make_unique<FontFamily>(L"Microsoft YaHei UI");
+    g_app.home_f_play    = std::make_unique<Font>(g_app.home_ff.get(), 16.5f * s, FontStyleBold, UnitPixel);
+    g_app.home_f_play_sm = std::make_unique<Font>(g_app.home_ff.get(), 13.0f * s, FontStyleBold, UnitPixel);
+    g_app.home_f_set     = std::make_unique<Font>(g_app.home_ff.get(), 15.5f * s, FontStyleBold, UnitPixel);
+}
 
 void load_embedded_bg() {
     HRSRC hr = FindResourceW(g_app.hInst, MAKEINTRESOURCEW(IDR_BG_PNG), RT_RCDATA);
@@ -179,6 +248,71 @@ void load_embedded_logo() {
     }
 }
 
+void ensure_render_cache() {
+    if (!g_app.bg_cache_dirty &&
+        g_app.surf_home_bg.w == g_app.win_w && g_app.surf_home_bg.h == g_app.win_h) {
+        return;
+    }
+    g_app.surf_home_bg.create(g_app.win_w, g_app.win_h);
+    g_app.surf_hud_bg.create(g_app.win_w, g_app.win_h);
+    g_app.surf_back.create(g_app.win_w, g_app.win_h);
+
+    // 1. Render scaled PIC1.PNG once into surf_hud_bg
+    {
+        Graphics g(g_app.surf_hud_bg.dc);
+        g.SetInterpolationMode(InterpolationModeHighQualityBicubic);
+        g.SetPixelOffsetMode(PixelOffsetModeHighQuality);
+        if (g_app.bg_img) {
+            float iw = (float)g_app.bg_img->GetWidth();
+            float ih = (float)g_app.bg_img->GetHeight();
+            float scale = std::max(g_app.win_w / iw, g_app.win_h / ih);
+            float dw = iw * scale;
+            float dh = ih * scale;
+            float dx = (g_app.win_w - dw) * 0.5f;
+            float dy = (g_app.win_h - dh) * 0.5f;
+            g.DrawImage(g_app.bg_img, RectF(dx, dy, dw, dh), 0, 0, iw, ih, UnitPixel);
+        } else {
+            LinearGradientBrush bg(Point(0, 0), Point(g_app.win_w, g_app.win_h),
+                                   Color(255, 16, 48, 96), Color(255, 8, 20, 44));
+            g.FillRectangle(&bg, 0, 0, g_app.win_w, g_app.win_h);
+        }
+    }
+
+    // 2. Copy scaled base background to surf_home_bg, then bake vignette + crisp vector SVG logo once
+    BitBlt(g_app.surf_home_bg.dc, 0, 0, g_app.win_w, g_app.win_h, g_app.surf_hud_bg.dc, 0, 0, SRCCOPY);
+    {
+        Graphics g(g_app.surf_home_bg.dc);
+        g.SetSmoothingMode(SmoothingModeHighQuality);
+        g.SetPixelOffsetMode(PixelOffsetModeHighQuality);
+
+        float vig_h = g_app.win_h * 0.24f;
+        LinearGradientBrush vig(
+            PointF(0, g_app.win_h - vig_h), PointF(0, (float)g_app.win_h),
+            Color(0, 4, 12, 24), Color(110, 4, 12, 24));
+        g.FillRectangle(&vig, 0.0f, g_app.win_h - vig_h, (float)g_app.win_w, vig_h);
+
+        if (g_app.logo_path) {
+            float logo_w = g_app.win_w * 0.595f;
+            float logo_scale = logo_w / g_app.logo_vb_w;
+            float logo_x = g_app.win_w * 0.040f;
+            float logo_y = g_app.win_h * 0.074f;
+            g.TranslateTransform(logo_x, logo_y);
+            g.ScaleTransform(logo_scale, logo_scale);
+            SolidBrush logo_br(Color(255, 0, 0, 0));
+            g.FillPath(&logo_br, g_app.logo_path);
+        }
+    }
+
+    // 3. Bake HUD dark scrim into surf_hud_bg once
+    {
+        Graphics g(g_app.surf_hud_bg.dc);
+        SolidBrush scrim(Color(135, 4, 10, 20));
+        g.FillRectangle(&scrim, 0, 0, g_app.win_w, g_app.win_h);
+    }
+
+    g_app.bg_cache_dirty = false;
+}
+
 void compute_layout() {
     float s = std::clamp(g_app.win_h / 648.0f, 0.72f, 1.55f);
 
@@ -225,11 +359,11 @@ void apply_window_scale(bool center = true) {
         h = max_h;
         w = (int)std::round(h * aspect);
     }
-    // Keep strictly within monitor work area (never covered by taskbar)
     if (w > wa_w) { w = wa_w; h = (int)std::round(w / aspect); }
     if (h > wa_h) { h = wa_h; w = (int)std::round(h * aspect); }
     g_app.win_w = std::max(640, w);
     g_app.win_h = std::max(360, h);
+    g_app.bg_cache_dirty = true;
     compute_layout();
 
     if (g_app.hwnd) {
@@ -267,59 +401,23 @@ void draw_gear_icon(Graphics& g, float cx, float cy, float r, const Color& col) 
 }
 
 void paint_home(HDC hdc) {
-    Bitmap back(g_app.win_w, g_app.win_h, PixelFormat32bppPARGB);
-    Graphics g(&back);
+    ensure_render_cache();
+    bool hud_open = oel::hud::is_open();
+
+    // Instant memory-to-memory blit of pre-baked background (PIC1 + logo / HUD scrim)
+    BitBlt(g_app.surf_back.dc, 0, 0, g_app.win_w, g_app.win_h,
+           hud_open ? g_app.surf_hud_bg.dc : g_app.surf_home_bg.dc, 0, 0, SRCCOPY);
+
+    Graphics g(g_app.surf_back.dc);
     g.SetSmoothingMode(SmoothingModeAntiAlias);
     g.SetTextRenderingHint(TextRenderingHintClearTypeGridFit);
-    g.SetInterpolationMode(InterpolationModeHighQualityBicubic);
-    g.SetPixelOffsetMode(PixelOffsetModeHighQuality);
-
-    // 1. Full-bleed PIC1.PNG
-    if (g_app.bg_img) {
-        float iw = (float)g_app.bg_img->GetWidth();
-        float ih = (float)g_app.bg_img->GetHeight();
-        float scale = std::max(g_app.win_w / iw, g_app.win_h / ih);
-        float dw = iw * scale;
-        float dh = ih * scale;
-        float dx = (g_app.win_w - dw) * 0.5f;
-        float dy = (g_app.win_h - dh) * 0.5f;
-        g.DrawImage(g_app.bg_img, RectF(dx, dy, dw, dh), 0, 0, iw, ih, UnitPixel);
-    } else {
-        LinearGradientBrush bg(Point(0, 0), Point(g_app.win_w, g_app.win_h),
-                               Color(255, 16, 48, 96), Color(255, 8, 20, 44));
-        g.FillRectangle(&bg, 0, 0, g_app.win_w, g_app.win_h);
-    }
 
     float s = std::clamp(g_app.win_h / 648.0f, 0.72f, 1.55f);
 
-    if (oel::hud::is_open()) {
-        // Render full Ace Combat Infinity style Settings HUD overlay
+    if (hud_open) {
         oel::hud::paint(g, g_app.win_w, g_app.win_h);
     } else {
-        // Gentle bottom vignette
-        float vig_h = g_app.win_h * 0.24f;
-        LinearGradientBrush vig(
-            PointF(0, g_app.win_h - vig_h), PointF(0, (float)g_app.win_h),
-            Color(0, 4, 12, 24), Color(110, 4, 12, 24));
-        g.FillRectangle(&vig, 0.0f, g_app.win_h - vig_h, (float)g_app.win_w, vig_h);
-
-        // Top-left vector title logo (operation_eternal_liberation_logo.svg)
-        if (g_app.logo_path) {
-            float logo_w = g_app.win_w * 0.595f;
-            float logo_scale = logo_w / g_app.logo_vb_w;
-            float logo_x = g_app.win_w * 0.040f;
-            float logo_y = g_app.win_h * 0.074f;
-
-            GraphicsState st = g.Save();
-            g.SetSmoothingMode(SmoothingModeHighQuality);
-            g.TranslateTransform(logo_x, logo_y);
-            g.ScaleTransform(logo_scale, logo_scale);
-            SolidBrush logo_br(Color(255, 0, 0, 0));
-            g.FillPath(&logo_br, g_app.logo_path);
-            g.Restore(st);
-        }
-
-        FontFamily ff(L"Microsoft YaHei UI");
+        ensure_home_fonts(s);
         StringFormat sf_c;
         sf_c.SetAlignment(StringAlignmentCenter);
         sf_c.SetLineAlignment(StringAlignmentCenter);
@@ -351,10 +449,9 @@ void paint_home(HDC hdc) {
 
             std::wstring label = g_app.game_running ? L"游戏运行中"
                                : (g_app.launching && !g_app.status_text.empty() ? g_app.status_text : L"开始游戏");
-            float fsz = (g_app.launching && label.size() > 5 ? 13.0f : 16.5f) * s;
-            Font font(&ff, fsz, FontStyleBold, UnitPixel);
+            Font* f = (g_app.launching && label.size() > 5) ? g_app.home_f_play_sm.get() : g_app.home_f_play.get();
             SolidBrush tb(Color(255, 240, 248, 255));
-            g.DrawString(label.c_str(), -1, &font, RectF(r.X + 20.0f * s, r.Y, r.Width - 20.0f * s, r.Height), &sf_c, &tb);
+            g.DrawString(label.c_str(), -1, f, RectF(r.X + 20.0f * s, r.Y, r.Width - 20.0f * s, r.Height), &sf_c, &tb);
         }
 
         // Floating ACI-style sharp HUD 「⚙ 设置」 button
@@ -373,13 +470,12 @@ void paint_home(HDC hdc) {
             float icon_r = 8.5f * s;
             draw_gear_icon(g, r.X + 36.0f * s, r.Y + r.Height * 0.5f, icon_r, Color(245, 220, 236, 252));
 
-            Font font(&ff, 15.5f * s, FontStyleBold, UnitPixel);
             SolidBrush tb(Color(255, 232, 242, 252));
-            g.DrawString(L"设置", -1, &font, RectF(r.X + 46.0f * s, r.Y, r.Width - 58.0f * s, r.Height), &sf_c, &tb);
+            g.DrawString(L"设置", -1, g_app.home_f_set.get(), RectF(r.X + 46.0f * s, r.Y, r.Width - 58.0f * s, r.Height), &sf_c, &tb);
         }
     }
 
-    // Top-right minimal ACI-style Minimize & Close buttons (always visible)
+    // Top-right minimal ACI-style Minimize & Close buttons
     auto draw_win_btn = [&](const RectF& r, HoverTarget t, bool is_close) {
         bool hov = (g_app.hover == t);
         SolidBrush bg(is_close && hov ? Color(230, 200, 52, 56)
@@ -402,12 +498,11 @@ void paint_home(HDC hdc) {
     draw_win_btn(g_app.rc_min, HoverTarget::Minimize, false);
     draw_win_btn(g_app.rc_close, HoverTarget::Close, true);
 
-    // Subtle 1px outer frame border
     Pen frame(Color(110, 74, 122, 168), 1.0f);
     g.DrawRectangle(&frame, 0.5f, 0.5f, g_app.win_w - 1.0f, g_app.win_h - 1.0f);
 
-    Graphics out(hdc);
-    out.DrawImage(&back, 0, 0);
+    // Fast native GDI present
+    BitBlt(hdc, 0, 0, g_app.win_w, g_app.win_h, g_app.surf_back.dc, 0, 0, SRCCOPY);
 }
 
 HoverTarget hit_test_chrome(float x, float y) {
@@ -440,94 +535,36 @@ void start_launch_flow() {
     if (g_app.launching || g_app.game_running) return;
     fs::path exe = g_app.settings.game_exe();
     if (!oel::util::safe_is_file(exe)) {
-        std::wstring msg = L"未找到 game.exe：\n" + exe.wstring() + L"\n\n请点击“设置”修改游戏目录。";
+        std::wstring msg = L"未找到 game.exe：\n" + exe.wstring() + L"\n\n请点击“设置” → “启动器与工具”修改游戏目录。";
         MessageBoxW(g_app.hwnd, msg.c_str(), L"无法启动游戏", MB_ICONWARNING);
         return;
     }
 
     g_app.launching = true;
-    set_status(L"准备中...");
+    set_status(L"启动游戏中...");
 
     auto st_copy = g_app.settings;
     HWND hwnd = g_app.hwnd;
-    int mon_fps = oel::util::monitor_refresh_rate(hwnd);
 
-    std::thread([st_copy, hwnd, mon_fps]() {
-        auto post_status = [hwnd](const wchar_t* s) {
-            PostMessageW(hwnd, WM_APP_LAUNCH_STATUS, 0, (LPARAM)new std::wstring(s));
-        };
+    std::thread([st_copy, hwnd]() {
         auto post_fail = [hwnd](const std::wstring& s) {
             PostMessageW(hwnd, WM_APP_LAUNCH_FAILED, 0, (LPARAM)new std::wstring(s));
         };
 
-        bool n2n_started = false;
-        std::wstring n2n_ip;
-
-        if (st_copy.n2n_enabled) {
-            auto edge = st_copy.n2n_edge_exe();
-            auto conf_dir = st_copy.n2n_conf_dir();
-            auto conf = oel::n2n::resolve_conf(conf_dir, st_copy.n2n_conf);
-            std::wstring hint = L"ACI-CN-N2N";
-            for (const auto& p : oel::n2n::list_profiles(conf_dir)) {
-                if (oel::util::iequals_w(p.path.wstring(), conf.wstring())) { hint = p.adapter_hint; break; }
-            }
-
-            if (oel::n2n::is_running()) {
-                n2n_ip = oel::n2n::detect_ip(hint);
-            } else {
-                if (!oel::util::safe_is_file(edge)) {
-                    post_fail(L"未找到 N2N 程序：\n" + edge.wstring() + L"\n\n请在“设置”中修改 N2N 目录。");
-                    return;
-                }
-                if (!oel::util::safe_is_file(conf)) {
-                    post_fail(L"未找到 N2N 配置文件：\n" + conf.wstring());
-                    return;
-                }
-                post_status(L"启动 N2N...");
-                auto r = oel::n2n::launch_elevated(edge, conf, st_copy.n2n_dir, st_copy.n2n_minimized);
-                if (r == oel::n2n::LaunchResult::Cancelled) {
-                    post_fail(L"已取消 N2N 管理员授权，启动已中止。");
-                    return;
-                }
-                if (r != oel::n2n::LaunchResult::Granted) {
-                    post_fail(L"启动 N2N 失败，请检查 N2N 目录权限。");
-                    return;
-                }
-                n2n_started = true;
-            }
-
-            if (st_copy.n2n_wait_ready) {
-                post_status(L"等待网卡...");
-                n2n_ip = oel::n2n::wait_for_ready(hint, st_copy.n2n_wait_timeout);
-            }
-        }
-
-        post_status(L"启动游戏中...");
         fs::path cfg_p = st_copy.config_ini();
         std::string bak_host, bak_url;
         bool offline_bak = false;
-        if (oel::util::safe_is_dir(cfg_p.parent_path())) {
+        if (st_copy.offline_mode && oel::util::safe_is_dir(cfg_p.parent_path())) {
             IniFile cfg(cfg_p);
-            bool dirty = false;
-            if (st_copy.n2n_auto_bind && !n2n_ip.empty()) {
-                cfg.set("RPCN", "BindAddress", oel::util::to_utf8(n2n_ip));
-                dirty = true;
-            }
-            if (st_copy.fps_follow_monitor) {
-                cfg.set("Video", "FrameRateLimit", std::to_string(std::clamp(mon_fps, 30, 240)));
-                dirty = true;
-            }
-            if (st_copy.offline_mode) {
-                bak_host = cfg.get("RPCN", "Host");
-                bak_url = cfg.get("GameServer", "Url");
-                offline_bak = true;
-                cfg.set("RPCN", "Host", "");
-                cfg.set("GameServer", "Url", "");
-                dirty = true;
-            }
-            if (dirty) cfg.save();
+            bak_host = cfg.get("RPCN", "Host");
+            bak_url = cfg.get("GameServer", "Url");
+            offline_bak = true;
+            cfg.set("RPCN", "Host", "");
+            cfg.set("GameServer", "Url", "");
+            cfg.save();
         }
 
+        // Launch game directly — recomp uses its bundled game\tss directly, no TSS copy on launch
         fs::path gexe = st_copy.game_exe();
         STARTUPINFOW si{sizeof(si)};
         PROCESS_INFORMATION pi{};
@@ -550,7 +587,7 @@ void start_launch_flow() {
             g_app.bak_rpcn_host = bak_host;
             g_app.bak_gs_url = bak_url;
         }
-        PostMessageW(hwnd, WM_APP_LAUNCH_DONE, n2n_started ? 1 : 0, (LPARAM)pi.hProcess);
+        PostMessageW(hwnd, WM_APP_LAUNCH_DONE, 0, (LPARAM)pi.hProcess);
 
         WaitForSingleObject(pi.hProcess, INFINITE);
         PostMessageW(hwnd, WM_APP_GAME_EXITED, 0, 0);
@@ -576,13 +613,11 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         DWORD pref = 2; // DWMWCP_ROUND
         DwmSetWindowAttribute(hwnd, 33, &pref, sizeof(pref));
         oel::hud::init(hwnd, g_app.hInst, &g_app.settings);
-        SetTimer(hwnd, 10, 1800, nullptr); // one-shot firewall check
-        SetTimer(hwnd, 11, 2000, nullptr); // status poll while HUD is open
+        SetTimer(hwnd, 10, 1800, nullptr); // one-shot background firewall preflight
         return 0;
     }
     case WM_TIMER:
         if (wp == 10) { KillTimer(hwnd, 10); check_firewall_once(); }
-        else if (wp == 11) { oel::hud::on_timer(); }
         return 0;
     case WM_ERASEBKGND:
         return 1;
@@ -634,7 +669,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_MOUSEWHEEL: {
         POINT pt{GET_X_LPARAM(lp), GET_Y_LPARAM(lp)};
         ScreenToClient(hwnd, &pt);
-        if (oel::hud::on_mouse_wheel(pt.x, pt.y, GET_WHEEL_DELTA_WPARAM(wp))) return 0;
+        oel::hud::on_mouse_wheel(pt.x, pt.y, GET_WHEEL_DELTA_WPARAM(wp));
         return 0;
     }
     case WM_LBUTTONDOWN: {
@@ -704,19 +739,13 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_APP_LAUNCH_DONE:
         g_app.launching = false;
         g_app.game_running = true;
-        g_app.n2n_started_by_us = (wp != 0);
         g_app.game_proc = (HANDLE)lp;
         set_status(L"");
-        oel::hud::refresh_status();
         return 0;
     case WM_APP_GAME_EXITED:
         if (g_app.game_proc) { CloseHandle(g_app.game_proc); g_app.game_proc = nullptr; }
         g_app.game_running = false;
         restore_offline_config();
-        if (g_app.settings.n2n_stop_on_exit && g_app.n2n_started_by_us) {
-            g_app.n2n_started_by_us = false;
-            oel::n2n::stop_n2n(false);
-        }
         oel::hud::refresh_status();
         InvalidateRect(hwnd, nullptr, FALSE);
         return 0;
@@ -733,7 +762,6 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         return 0;
     case WM_APP_VERIFY_PROGRESS:
     case WM_APP_VERIFY_DONE:
-    case WM_APP_TSS_DL_DONE:
     case WM_APP_UPDATE_DONE:
         oel::hud::on_app_msg(msg, wp, lp);
         return 0;
@@ -741,7 +769,6 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
         apply_window_scale(true);
         return 0;
     case WM_DESTROY:
-        KillTimer(hwnd, 11);
         oel::hud::shutdown();
         restore_offline_config();
         if (g_app.game_proc) { CloseHandle(g_app.game_proc); g_app.game_proc = nullptr; }
@@ -755,15 +782,6 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
 } // namespace
 
 int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nCmdShow) {
-    int argc = 0;
-    LPWSTR* argv = CommandLineToArgvW(GetCommandLineW(), &argc);
-    if (argv && argc >= 2 && wcscmp(argv[1], L"--n2n-helper") == 0) {
-        int rc = oel::n2n::run_helper_mode(argc, argv);
-        LocalFree(argv);
-        return rc;
-    }
-    if (argv) LocalFree(argv);
-
     CoInitializeEx(nullptr, COINIT_APARTMENTTHREADED);
     INITCOMMONCONTROLSEX icc{sizeof(icc), ICC_STANDARD_CLASSES};
     InitCommonControlsEx(&icc);
@@ -787,6 +805,7 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nCmdShow) {
     RegisterClassExW(&wc);
 
     apply_window_scale(false);
+    ensure_render_cache();
 
     HMONITOR mon = MonitorFromPoint({0, 0}, MONITOR_DEFAULTTOPRIMARY);
     MONITORINFO mi{sizeof(mi)};
@@ -812,6 +831,13 @@ int WINAPI wWinMain(HINSTANCE hInst, HINSTANCE, LPWSTR, int nCmdShow) {
         DispatchMessageW(&msg);
     }
 
+    g_app.home_f_play.reset();
+    g_app.home_f_play_sm.reset();
+    g_app.home_f_set.reset();
+    g_app.home_ff.reset();
+    g_app.surf_back.destroy();
+    g_app.surf_hud_bg.destroy();
+    g_app.surf_home_bg.destroy();
     if (g_app.logo_path) { delete g_app.logo_path; g_app.logo_path = nullptr; }
     if (g_app.bg_img) { delete g_app.bg_img; g_app.bg_img = nullptr; }
     if (g_app.bg_stream) { g_app.bg_stream->Release(); g_app.bg_stream = nullptr; }

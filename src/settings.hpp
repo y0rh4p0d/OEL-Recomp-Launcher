@@ -142,29 +142,22 @@ public:
 };
 
 struct LauncherSettings {
-    std::wstring game_dir = LR"(D:\Games\Operation-eternal-liberation-recomp-win64)";
-    std::wstring n2n_dir = LR"(D:\Games\ACI-CN-N2N-Client v2.3)";
-    std::wstring save_tus_root;
-    std::wstring save_editor_folder;
-    std::wstring n2n_conf = L"edge_UDP.conf";
-    bool n2n_enabled = true;
-    bool n2n_wait_ready = true;
-    int n2n_wait_timeout = 12;
-    bool n2n_auto_bind = false;
-    bool n2n_minimized = false;
-    bool n2n_stop_on_exit = false;
+    std::wstring game_dir;
     bool offline_mode = false;
-    bool fps_follow_monitor = false;
-    int window_scale_pct = 60; // 40..90, default 60% of monitor work area
-    std::wstring tss_download_url;
-    bool auto_check_updates = false;
+    int window_scale_pct = 60; // 40..90, default 60% of monitor resolution
     std::wstring update_channel = L"main";
 
-    static inline const wchar_t* VERSION = L"1.0.3.4-native";
+    static inline const wchar_t* VERSION = L"1.1.0-native";
     static inline const wchar_t* COMM_ID = L"NPWR04428_00";
 
     static fs::path file_path() {
         return util::exe_dir() / L"launcher.ini";
+    }
+
+    static std::wstring detect_default_game_dir() {
+        fs::path local = util::exe_dir();
+        if (util::safe_is_file(local / L"game.exe")) return local.wstring();
+        return LR"(D:\Games\Operation-eternal-liberation-recomp-win64)";
     }
 
     fs::path game_exe() const { return fs::path(game_dir) / L"game.exe"; }
@@ -202,25 +195,8 @@ struct LauncherSettings {
         return fs::path(game_dir) / L"game" / L"tss";
     }
 
-    fs::path n2n_edge_exe() const {
-        fs::path c = fs::path(n2n_dir) / L"Client" / L"edge.exe";
-        if (util::safe_is_file(c)) return c;
-        fs::path d = fs::path(n2n_dir) / L"edge.exe";
-        if (util::safe_is_file(d)) return d;
-        return c;
-    }
-
-    fs::path n2n_conf_dir() const {
-        fs::path c = fs::path(n2n_dir) / L"Client";
-        return util::safe_is_dir(c) ? c : fs::path(n2n_dir);
-    }
-
-    fs::path tus_root() const {
-        if (!save_tus_root.empty()) return fs::path(save_tus_root);
-        return fs::path(game_dir) / L"tus";
-    }
-
     void load() {
+        if (game_dir.empty()) game_dir = detect_default_game_dir();
         IniFile ini(file_path());
         if (ini.lines.empty()) return;
         auto getw = [&](const char* sec, const char* key, const std::wstring& def) {
@@ -238,21 +214,8 @@ struct LauncherSettings {
             try { return std::stoi(v); } catch (...) { return def; }
         };
         game_dir = getw("Paths", "GameDir", game_dir);
-        n2n_dir = getw("Paths", "N2NDir", n2n_dir);
-        save_tus_root = util::to_wide(ini.get("Paths", "SaveTusRoot"));
-        save_editor_folder = util::to_wide(ini.get("Paths", "SaveEditorFolder"));
-        n2n_conf = getw("N2N", "Conf", n2n_conf);
-        n2n_enabled = getb("N2N", "Enabled", n2n_enabled);
-        n2n_wait_ready = getb("N2N", "WaitReady", n2n_wait_ready);
-        n2n_wait_timeout = std::clamp(geti("N2N", "WaitTimeout", n2n_wait_timeout), 2, 60);
-        n2n_auto_bind = getb("N2N", "AutoBind", n2n_auto_bind);
-        n2n_minimized = getb("N2N", "Minimized", n2n_minimized);
-        n2n_stop_on_exit = getb("N2N", "StopOnExit", n2n_stop_on_exit);
         offline_mode = getb("Launch", "OfflineMode", offline_mode);
-        fps_follow_monitor = getb("Launch", "FpsFollowMonitor", fps_follow_monitor);
         window_scale_pct = std::clamp(geti("UI", "WindowScalePct", window_scale_pct), 40, 90);
-        tss_download_url = util::to_wide(ini.get("Misc", "TssDownloadUrl"));
-        auto_check_updates = getb("Misc", "AutoCheckUpdates", auto_check_updates);
         update_channel = getw("Misc", "UpdateChannel", update_channel);
     }
 
@@ -260,21 +223,8 @@ struct LauncherSettings {
         IniFile ini;
         ini.path = file_path();
         ini.set("Paths", "GameDir", util::to_utf8(game_dir));
-        ini.set("Paths", "N2NDir", util::to_utf8(n2n_dir));
-        ini.set("Paths", "SaveTusRoot", util::to_utf8(save_tus_root));
-        ini.set("Paths", "SaveEditorFolder", util::to_utf8(save_editor_folder));
-        ini.set("N2N", "Conf", util::to_utf8(n2n_conf));
-        ini.set("N2N", "Enabled", n2n_enabled ? "1" : "0");
-        ini.set("N2N", "WaitReady", n2n_wait_ready ? "1" : "0");
-        ini.set("N2N", "WaitTimeout", std::to_string(n2n_wait_timeout));
-        ini.set("N2N", "AutoBind", n2n_auto_bind ? "1" : "0");
-        ini.set("N2N", "Minimized", n2n_minimized ? "1" : "0");
-        ini.set("N2N", "StopOnExit", n2n_stop_on_exit ? "1" : "0");
         ini.set("Launch", "OfflineMode", offline_mode ? "1" : "0");
-        ini.set("Launch", "FpsFollowMonitor", fps_follow_monitor ? "1" : "0");
         ini.set("UI", "WindowScalePct", std::to_string(window_scale_pct));
-        ini.set("Misc", "TssDownloadUrl", util::to_utf8(tss_download_url));
-        ini.set("Misc", "AutoCheckUpdates", auto_check_updates ? "1" : "0");
         ini.set("Misc", "UpdateChannel", util::to_utf8(update_channel));
         return ini.save();
     }
