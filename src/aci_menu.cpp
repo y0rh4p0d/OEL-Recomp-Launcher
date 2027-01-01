@@ -52,6 +52,7 @@ struct MenuRow {
     std::function<void()> activate;
     std::function<bool(const std::wstring& txt, std::wstring& err)> commit_text;
     std::function<std::wstring()> get_edit_raw;
+    std::function<std::wstring()> get_help;
 };
 
 enum class SubView { None, TssList, VerifyReport };
@@ -454,6 +455,11 @@ void build_pages() {
                         show_toast(L"已更新 [Game] TssDir");
                     }
                 }
+            },
+            nullptr, nullptr,
+            []() -> std::wstring {
+                return L"对应 config.ini 中 [Game] TssDir（留空使用默认 game\\tss）。\n当前生效：" +
+                       g.settings->resolve_tss_dir(g.cfg_cache).wstring();
             }
         });
         p.rows.push_back({
@@ -507,6 +513,117 @@ void build_pages() {
                     refresh_fw_async();
                     show_toast(L"已更新游戏目录");
                 }
+            },
+            nullptr, nullptr,
+            []() -> std::wstring {
+                return L"选择包含 game.exe 与 config.ini 的目录。\n当前路径：" + g.settings->game_dir;
+            }
+        });
+        p.rows.push_back({
+            L"游戏资源文件夹 (game / UsrDir)",
+            L"选择游戏资源根目录（含 USRDIR / EBOOT.ELF / tss）或直接选择 USRDIR；写入 config.ini。",
+            RowKind::Action,
+            []() -> std::wstring {
+                auto v = cfg_get("Game", "UsrDir");
+                if (v.empty()) return L"默认 (game\\USRDIR)";
+                fs::path fp = oel::util::to_wide(v);
+                std::wstring nm = fp.filename().wstring();
+                if (oel::util::iequals_w(nm, L"USRDIR") && fp.has_parent_path()) {
+                    std::wstring par = fp.parent_path().filename().wstring();
+                    if (!par.empty()) return par + L"\\USRDIR";
+                }
+                return nm;
+            },
+            nullptr,
+            []() {
+                fs::path cur = g.settings->resolve_usrdir(g.cfg_cache);
+                fs::path init = oel::util::safe_is_dir(cur) ? cur : fs::path(g.settings->game_dir);
+                auto d = oel::util::browse_folder(g.hwnd, L"选择 game 资源文件夹（包含 USRDIR / EBOOT.ELF）或直接选择 USRDIR", init.wstring());
+                if (d.empty()) return;
+
+                fs::path sel(d);
+                fs::path sub_usr = sel / L"USRDIR";
+                bool picked_root = oel::util::safe_is_dir(sub_usr);
+                fs::path usr_target = picked_root ? sub_usr : sel;
+                fs::path base_dir = picked_root ? sel : sel.parent_path();
+
+                if (!cfg_set("Game", "UsrDir", oel::util::to_utf8(usr_target.wstring()))) return;
+
+                std::wstring summary = L"已设置 UsrDir";
+                // Auto-detect EBOOT.ELF / EBOOT.elf in resource root (game) or inside USRDIR
+                fs::path found_eboot;
+                for (const fs::path& dir : {base_dir, usr_target}) {
+                    for (auto name : {L"EBOOT.ELF", L"EBOOT.elf"}) {
+                        fs::path cand = dir / name;
+                        if (oel::util::safe_is_file(cand)) { found_eboot = cand; break; }
+                    }
+                    if (!found_eboot.empty()) break;
+                }
+                if (!found_eboot.empty() && (picked_root || cfg_get("Game", "Eboot").empty())) {
+                    if (cfg_set("Game", "Eboot", oel::util::to_utf8(found_eboot.wstring()))) {
+                        summary += L" / Eboot";
+                    }
+                }
+                // Auto-detect tss folder when user selected the game resource root
+                if (picked_root) {
+                    fs::path sub_tss = sel / L"tss";
+                    if (oel::util::safe_is_dir(sub_tss)) {
+                        if (cfg_set("Game", "TssDir", oel::util::to_utf8(sub_tss.wstring()))) {
+                            summary += L" / TssDir";
+                        }
+                    }
+                }
+                refresh_tss_cache();
+                show_toast(summary + L"：" + usr_target.wstring());
+            },
+            nullptr, nullptr,
+            []() -> std::wstring {
+                return L"选择 game 资源文件夹（自动关联 USRDIR、EBOOT.ELF、tss）或直接选 USRDIR。\n当前 UsrDir：" +
+                       g.settings->resolve_usrdir(g.cfg_cache).wstring();
+            }
+        });
+        p.rows.push_back({
+            L"EBOOT 文件 (Eboot)",
+            L"单独指定 EBOOT.ELF / EBOOT.elf 文件路径（对应 config.ini 中 [Game] Eboot）。",
+            RowKind::Action,
+            []() -> std::wstring {
+                auto v = cfg_get("Game", "Eboot");
+                return v.empty() ? L"默认 (game\\EBOOT.ELF)" : fs::path(oel::util::to_wide(v)).filename().wstring();
+            },
+            nullptr,
+            []() {
+                fs::path cur = g.settings->resolve_eboot(g.cfg_cache);
+                std::wstring init = oel::util::safe_is_file(cur) ? cur.wstring() : L"";
+                auto f = oel::util::browse_file(g.hwnd, L"选择 EBOOT.ELF 文件", L"ELF 文件 (*.elf;*.ELF)\0*.elf;*.ELF\0所有文件 (*.*)\0*.*\0", init);
+                if (!f.empty()) {
+                    if (cfg_set("Game", "Eboot", oel::util::to_utf8(f))) {
+                        show_toast(L"已更新 [Game] Eboot：" + f);
+                    }
+                }
+            },
+            nullptr, nullptr,
+            []() -> std::wstring {
+                return L"对应 config.ini 中 [Game] Eboot（留空使用默认 game\\EBOOT.ELF）。\n当前生效：" +
+                       g.settings->resolve_eboot(g.cfg_cache).wstring();
+            }
+        });
+        p.rows.push_back({
+            L"恢复默认资源路径",
+            L"清空 config.ini 中的 [Game] UsrDir / Eboot / TssDir，恢复使用 game.exe 同级 game\\ 目录。",
+            RowKind::Action,
+            []() -> std::wstring {
+                bool custom = !cfg_get("Game", "UsrDir").empty() || !cfg_get("Game", "Eboot").empty() || !cfg_get("Game", "TssDir").empty();
+                return custom ? L"重置" : L"已是默认";
+            },
+            nullptr,
+            []() {
+                bool custom = !cfg_get("Game", "UsrDir").empty() || !cfg_get("Game", "Eboot").empty() || !cfg_get("Game", "TssDir").empty();
+                if (!custom) { show_toast(L"当前已使用默认 game\\ 资源路径"); return; }
+                cfg_set("Game", "UsrDir", "");
+                cfg_set("Game", "Eboot", "");
+                cfg_set("Game", "TssDir", "");
+                refresh_tss_cache();
+                show_toast(L"已清空自定义路径，恢复默认 game\\ 目录");
             }
         });
         p.rows.push_back({
@@ -1039,7 +1156,8 @@ void paint(Graphics& gr, int win_w, int win_h) {
         } else if (g.sub != SubView::None) {
             help_txt = L"按 Esc 或点击右上角「返回」回到设置菜单；可使用滚轮或 ↑↓ 浏览列表。";
         } else if (g.page >= 0 && (size_t)g.page < g.pages.size() && g.sel >= 0 && (size_t)g.sel < g.pages[(size_t)g.page].rows.size()) {
-            help_txt = g.pages[(size_t)g.page].rows[(size_t)g.sel].help;
+            const auto& r = g.pages[(size_t)g.page].rows[(size_t)g.sel];
+            help_txt = r.get_help ? r.get_help() : r.help;
         }
         RectF hr(g.rc_help_panel.X + 16.0f * s, g.rc_help_panel.Y + 12.0f * s,
                  g.rc_help_panel.Width - 32.0f * s, g.rc_help_panel.Height - 24.0f * s);
