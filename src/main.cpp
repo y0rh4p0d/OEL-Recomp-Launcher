@@ -796,6 +796,7 @@ LRESULT CALLBACK MainWndProc(HWND hwnd, UINT msg, WPARAM wp, LPARAM lp) {
     case WM_APP_VERIFY_PROGRESS:
     case WM_APP_VERIFY_DONE:
     case WM_APP_UPDATE_DONE:
+    case WM_APP_RPCN_DONE:
         oel::hud::on_app_msg(msg, wp, lp);
         return 0;
     case WM_APP_SCALE_CHANGED:

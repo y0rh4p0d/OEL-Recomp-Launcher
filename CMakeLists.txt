@@ -39,6 +39,8 @@ target_link_libraries(OEL-Recomp-Launcher PRIVATE
     uuid
     iphlpapi
     ws2_32
+    secur32
+    crypt32
     winhttp
     bcrypt
     advapi32

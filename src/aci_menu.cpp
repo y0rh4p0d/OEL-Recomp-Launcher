@@ -2,6 +2,7 @@
 #include "firewall.hpp"
 #include "net_info.hpp"
 #include "resource.h"
+#include "rpcn_account.hpp"
 #include "tss.hpp"
 #include "updater.hpp"
 #include "verify.hpp"
@@ -55,7 +56,16 @@ struct MenuRow {
     std::function<std::wstring()> get_help;
 };
 
-enum class SubView { None, TssList, VerifyReport };
+enum class SubView { None, TssList, VerifyReport, RpcnRegister, RpcnRecover };
+
+enum class RpcnOpKind { TestLogin, CreateAccount, ResendToken, SendResetToken, ResetPassword };
+
+struct RpcnAsyncResult {
+    RpcnOpKind kind = RpcnOpKind::TestLogin;
+    oel::rpcn::OpResult res;
+    std::string npid;
+    std::string password;
+};
 
 struct PageDef {
     std::wstring title;
@@ -134,14 +144,29 @@ struct HudState {
     // Background workers
     bool verifying = false;
     bool checking_upd = false;
+    bool rpcn_busy = false;
+    std::wstring rpcn_check_badge = L"点击检查";
     oel::verify::Report verify_report;
     bool has_verify_report = false;
     std::wstring verify_progress_txt;
+
+    // RPCN account form state
+    std::wstring reg_user;
+    std::wstring reg_pass;
+    std::wstring reg_pass2;
+    std::wstring reg_email;
+
+    std::wstring rec_user;
+    std::wstring rec_email;
+    std::wstring rec_token;
+    std::wstring rec_pass;
+    std::wstring rec_pass2;
 
     // Subview modal
     SubView sub = SubView::None;
     int sub_sel = 0;
     int sub_scroll = 0;
+    std::vector<MenuRow> sub_rows;
 
     // Layout rects
     RectF rc_close_badge;
@@ -256,6 +281,266 @@ void refresh_fw_async() {
         int code = (st.state == oel::firewall::State::Ok) ? 1 : (st.is_problem() ? 0 : 2);
         PostMessageW(hw, WM_APP_FW_DONE, 99, (LPARAM)code);
     }).detach();
+}
+
+oel::rpcn::ServerConfig make_rpcn_server_cfg() {
+    oel::rpcn::ServerConfig sc;
+    sc.host = cfg_get("RPCN", "Host");
+    sc.port = cfg_get("RPCN", "Port", "31313");
+    if (sc.port.empty()) sc.port = "31313";
+    sc.cert_sha256 = cfg_get("RPCN", "CertSha256");
+    sc.trust_dir = fs::path(g.settings->game_dir) / L"rpcn-trust";
+    return sc;
+}
+
+void start_rpcn_test_login() {
+    if (g.rpcn_busy) { show_toast(L"RPCN 请求进行中，请稍候...", true); return; }
+    auto sc = make_rpcn_server_cfg();
+    std::string npid = cfg_get("RPCN", "NpId");
+    std::string pass = cfg_get("RPCN", "Password");
+    std::string tok  = cfg_get("RPCN", "Token");
+    if (sc.host.empty()) { show_toast(L"请先在 [RPCN 设置] 填写 RPCN Host", true); return; }
+    if (npid.empty() || pass.empty()) { show_toast(L"请先在 [RPCN 设置] 填写账号 (NpId) 和密码", true); return; }
+
+    g.rpcn_busy = true;
+    g.rpcn_check_badge = L"检查中...";
+    show_toast(L"正在连接 " + oel::util::to_wide(sc.host) + L" 并计算 PBKDF2 密钥验证登录...");
+    HWND hw = g.hwnd;
+    std::thread([hw, sc, npid, pass, tok]() {
+        auto* out = new RpcnAsyncResult();
+        out->kind = RpcnOpKind::TestLogin;
+        out->npid = npid;
+        out->res = oel::rpcn::test_login(sc, npid, pass, tok);
+        PostMessageW(hw, WM_APP_RPCN_DONE, 0, (LPARAM)out);
+    }).detach();
+}
+
+void start_rpcn_resend_token() {
+    if (g.rpcn_busy) { show_toast(L"RPCN 请求进行中，请稍候...", true); return; }
+    auto sc = make_rpcn_server_cfg();
+    std::string npid = cfg_get("RPCN", "NpId");
+    std::string pass = cfg_get("RPCN", "Password");
+    if (sc.host.empty()) { show_toast(L"请先在 [RPCN 设置] 填写 RPCN Host", true); return; }
+    if (npid.empty() || pass.empty()) { show_toast(L"请先在 [RPCN 设置] 填写账号 (NpId) 和密码", true); return; }
+
+    g.rpcn_busy = true;
+    show_toast(L"正在请求重发邮箱验证 Token...");
+    HWND hw = g.hwnd;
+    std::thread([hw, sc, npid, pass]() {
+        auto* out = new RpcnAsyncResult();
+        out->kind = RpcnOpKind::ResendToken;
+        out->npid = npid;
+        out->res = oel::rpcn::resend_token(sc, npid, pass);
+        PostMessageW(hw, WM_APP_RPCN_DONE, 0, (LPARAM)out);
+    }).detach();
+}
+
+void open_register_form() {
+    g.sub_rows.clear();
+    g.sub_rows.push_back({
+        L"用户名 (NpId)",
+        L"3–16 位，仅允许字母 (a-z, A-Z)、数字 (0-9)、连字符 (-) 与下划线 (_)，区分大小写。",
+        RowKind::Text,
+        []() -> std::wstring { return g.reg_user.empty() ? L"（点击输入）" : g.reg_user; },
+        nullptr, nullptr,
+        [](const std::wstring& s, std::wstring& err) {
+            std::wstring t = oel::util::trim_w(s);
+            if (!t.empty() && !oel::rpcn::validate_username(oel::util::to_utf8(t), err)) return false;
+            g.reg_user = t;
+            return true;
+        },
+        []() -> std::wstring { return g.reg_user; }
+    });
+    g.sub_rows.push_back({
+        L"设置密码",
+        L"输入新账号的登录密码（发送至服务器前会按 RPCN 协议进行 PBKDF2-HMAC-SHA3-256 派生）。",
+        RowKind::Password,
+        []() -> std::wstring { return g.reg_pass.empty() ? L"（点击输入）" : L"••••••••"; },
+        nullptr, nullptr,
+        [](const std::wstring& s, std::wstring&) { g.reg_pass = s; return true; },
+        []() -> std::wstring { return g.reg_pass; }
+    });
+    g.sub_rows.push_back({
+        L"确认密码",
+        L"再次输入密码以防止拼写错误。",
+        RowKind::Password,
+        []() -> std::wstring { return g.reg_pass2.empty() ? L"（点击输入）" : L"••••••••"; },
+        nullptr, nullptr,
+        [](const std::wstring& s, std::wstring&) { g.reg_pass2 = s; return true; },
+        []() -> std::wstring { return g.reg_pass2; }
+    });
+    g.sub_rows.push_back({
+        L"电子邮箱",
+        L"用于接收账号激活 Token 及后续找回密码（服务器不会用于其他用途）。",
+        RowKind::Text,
+        []() -> std::wstring { return g.reg_email.empty() ? L"（点击输入）" : g.reg_email; },
+        nullptr, nullptr,
+        [](const std::wstring& s, std::wstring& err) {
+            std::wstring t = oel::util::trim_w(s);
+            if (!t.empty() && !oel::rpcn::validate_email(oel::util::to_utf8(t), err)) return false;
+            g.reg_email = t;
+            return true;
+        },
+        []() -> std::wstring { return g.reg_email; }
+    });
+    g.sub_rows.push_back({
+        L"提交注册",
+        L"向当前 [RPCN 设置] 中的服务器提交注册；成功后自动保存账号与密码到 config.ini。",
+        RowKind::Action,
+        []() -> std::wstring { return g.rpcn_busy ? L"提交中..." : L"立即注册"; },
+        nullptr,
+        []() {
+            if (g.rpcn_busy) { show_toast(L"RPCN 请求进行中，请稍候...", true); return; }
+            auto sc = make_rpcn_server_cfg();
+            if (sc.host.empty()) { show_toast(L"请先在 [RPCN 设置] 填写 RPCN Host", true); return; }
+            std::string u = oel::util::to_utf8(g.reg_user);
+            std::string p1 = oel::util::to_utf8(g.reg_pass);
+            std::string p2 = oel::util::to_utf8(g.reg_pass2);
+            std::string em = oel::util::to_utf8(g.reg_email);
+            std::wstring err;
+            if (!oel::rpcn::validate_username(u, err)) { show_toast(err, true); return; }
+            if (p1.empty()) { show_toast(L"请先填写密码", true); return; }
+            if (p1 != p2) { show_toast(L"两次输入的密码不一致", true); return; }
+            if (!oel::rpcn::validate_email(em, err)) { show_toast(err, true); return; }
+
+            std::wstring confirm = L"即将向 " + oel::util::to_wide(sc.host + ":" + sc.port) +
+                                   L" 注册账号：\n\n用户名：" + g.reg_user + L"\n邮箱：" + g.reg_email + L"\n\n确认提交吗？";
+            if (MessageBoxW(g.hwnd, confirm.c_str(), L"确认注册 RPCN 账号", MB_YESNO | MB_ICONQUESTION) != IDYES) return;
+
+            g.rpcn_busy = true;
+            show_toast(L"正在派生密钥并向服务器提交注册...");
+            HWND hw = g.hwnd;
+            std::thread([hw, sc, u, p1, em]() {
+                auto* out = new RpcnAsyncResult();
+                out->kind = RpcnOpKind::CreateAccount;
+                out->npid = u;
+                out->password = p1;
+                out->res = oel::rpcn::create_account(sc, u, p1, em);
+                PostMessageW(hw, WM_APP_RPCN_DONE, 0, (LPARAM)out);
+            }).detach();
+        }
+    });
+    g.sub = SubView::RpcnRegister;
+    g.sub_sel = 0;
+    g.sub_scroll = 0;
+}
+
+void open_recover_form() {
+    if (g.rec_user.empty()) g.rec_user = oel::util::to_wide(cfg_get("RPCN", "NpId"));
+    g.sub_rows.clear();
+    g.sub_rows.push_back({
+        L"用户名 (NpId)",
+        L"输入需要找回密码的 RPCN 用户名（默认预填 config.ini 中的 NpId）。",
+        RowKind::Text,
+        []() -> std::wstring { return g.rec_user.empty() ? L"（点击输入）" : g.rec_user; },
+        nullptr, nullptr,
+        [](const std::wstring& s, std::wstring&) { g.rec_user = oel::util::trim_w(s); return true; },
+        []() -> std::wstring { return g.rec_user; }
+    });
+    g.sub_rows.push_back({
+        L"注册邮箱",
+        L"输入注册该账号时填写的电子邮箱（仅步骤 1 请求重置令牌时需要）。",
+        RowKind::Text,
+        []() -> std::wstring { return g.rec_email.empty() ? L"（点击输入）" : g.rec_email; },
+        nullptr, nullptr,
+        [](const std::wstring& s, std::wstring& err) {
+            std::wstring t = oel::util::trim_w(s);
+            if (!t.empty() && !oel::rpcn::validate_email(oel::util::to_utf8(t), err)) return false;
+            g.rec_email = t;
+            return true;
+        },
+        []() -> std::wstring { return g.rec_email; }
+    });
+    g.sub_rows.push_back({
+        L"[步骤 1] 发送重置令牌到邮箱",
+        L"向服务器申请密码重置令牌（Reset Token）；如已收到邮件可直接跳至下方步骤 2。",
+        RowKind::Action,
+        []() -> std::wstring { return g.rpcn_busy ? L"发送中..." : L"发送令牌"; },
+        nullptr,
+        []() {
+            if (g.rpcn_busy) { show_toast(L"RPCN 请求进行中，请稍候...", true); return; }
+            auto sc = make_rpcn_server_cfg();
+            if (sc.host.empty()) { show_toast(L"请先在 [RPCN 设置] 填写 RPCN Host", true); return; }
+            std::string u = oel::util::to_utf8(g.rec_user);
+            std::string em = oel::util::to_utf8(g.rec_email);
+            std::wstring err;
+            if (u.empty()) { show_toast(L"请先填写用户名 (NpId)", true); return; }
+            if (!oel::rpcn::validate_email(em, err)) { show_toast(err, true); return; }
+
+            g.rpcn_busy = true;
+            show_toast(L"正在向服务器请求发送密码重置令牌...");
+            HWND hw = g.hwnd;
+            std::thread([hw, sc, u, em]() {
+                auto* out = new RpcnAsyncResult();
+                out->kind = RpcnOpKind::SendResetToken;
+                out->npid = u;
+                out->res = oel::rpcn::send_reset_token(sc, u, em);
+                PostMessageW(hw, WM_APP_RPCN_DONE, 0, (LPARAM)out);
+            }).detach();
+        }
+    });
+    g.sub_rows.push_back({
+        L"重置令牌 (Reset Token)",
+        L"输入邮箱收到的密码重置令牌（注意：不是注册时的账号验证 Token）。",
+        RowKind::Text,
+        []() -> std::wstring { return g.rec_token.empty() ? L"（点击输入）" : g.rec_token; },
+        nullptr, nullptr,
+        [](const std::wstring& s, std::wstring&) { g.rec_token = oel::util::trim_w(s); return true; },
+        []() -> std::wstring { return g.rec_token; }
+    });
+    g.sub_rows.push_back({
+        L"新密码",
+        L"输入要设置的新登录密码。",
+        RowKind::Password,
+        []() -> std::wstring { return g.rec_pass.empty() ? L"（点击输入）" : L"••••••••"; },
+        nullptr, nullptr,
+        [](const std::wstring& s, std::wstring&) { g.rec_pass = s; return true; },
+        []() -> std::wstring { return g.rec_pass; }
+    });
+    g.sub_rows.push_back({
+        L"确认新密码",
+        L"再次输入新密码以确认一致。",
+        RowKind::Password,
+        []() -> std::wstring { return g.rec_pass2.empty() ? L"（点击输入）" : L"••••••••"; },
+        nullptr, nullptr,
+        [](const std::wstring& s, std::wstring&) { g.rec_pass2 = s; return true; },
+        []() -> std::wstring { return g.rec_pass2; }
+    });
+    g.sub_rows.push_back({
+        L"[步骤 2] 提交重置密码",
+        L"使用上方重置令牌修改密码；成功后自动同步新密码至 config.ini。",
+        RowKind::Action,
+        []() -> std::wstring { return g.rpcn_busy ? L"提交中..." : L"确认重置"; },
+        nullptr,
+        []() {
+            if (g.rpcn_busy) { show_toast(L"RPCN 请求进行中，请稍候...", true); return; }
+            auto sc = make_rpcn_server_cfg();
+            if (sc.host.empty()) { show_toast(L"请先在 [RPCN 设置] 填写 RPCN Host", true); return; }
+            std::string u = oel::util::to_utf8(g.rec_user);
+            std::string tok = oel::util::to_utf8(g.rec_token);
+            std::string p1 = oel::util::to_utf8(g.rec_pass);
+            std::string p2 = oel::util::to_utf8(g.rec_pass2);
+            if (u.empty()) { show_toast(L"请填写用户名 (NpId)", true); return; }
+            if (tok.empty()) { show_toast(L"请填写邮箱收到的重置令牌 (Reset Token)", true); return; }
+            if (p1.empty()) { show_toast(L"请填写新密码", true); return; }
+            if (p1 != p2) { show_toast(L"两次输入的新密码不一致", true); return; }
+
+            g.rpcn_busy = true;
+            show_toast(L"正在派生新密钥并提交密码重置...");
+            HWND hw = g.hwnd;
+            std::thread([hw, sc, u, tok, p1]() {
+                auto* out = new RpcnAsyncResult();
+                out->kind = RpcnOpKind::ResetPassword;
+                out->npid = u;
+                out->password = p1;
+                out->res = oel::rpcn::reset_password(sc, u, tok, p1);
+                PostMessageW(hw, WM_APP_RPCN_DONE, 0, (LPARAM)out);
+            }).detach();
+        }
+    });
+    g.sub = SubView::RpcnRecover;
+    g.sub_sel = 0;
+    g.sub_scroll = 0;
 }
 
 void build_pages() {
@@ -373,7 +658,58 @@ void build_pages() {
         g.pages.push_back(std::move(p));
     }
 
-    // ==================== 1. TSS 管理 ====================
+    // ==================== 1. RPCN 账户 ====================
+    {
+        PageDef p{L"RPCN 账户", {}};
+        p.rows.push_back({
+            L"登录检查 (测试当前账号)",
+            L"使用当前 config.ini 中的 Host / Port / NpId / Password / Token 发起 TLS 1.2 登录验证，\n验证成功后立即断开会话（不影响随后启动游戏）。",
+            RowKind::Action,
+            []() -> std::wstring { return g.rpcn_busy ? L"请求中..." : g.rpcn_check_badge; },
+            nullptr,
+            []() { start_rpcn_test_login(); }
+        });
+        p.rows.push_back({
+            L"注册新 RPCN 账号...",
+            L"打开注册表单，向当前配置的 RPCN 服务器创建新账号（协议 v34）。\n注册成功后将自动保存账号与密码至 config.ini。",
+            RowKind::Action,
+            []() -> std::wstring { return L"打开表单"; },
+            nullptr,
+            []() { open_register_form(); }
+        });
+        p.rows.push_back({
+            L"找回 / 重置密码...",
+            L"打开密码找回表单：通过绑定邮箱获取重置令牌 (Reset Token) 并重设登录密码。\n重置成功后自动同步新密码至 config.ini。",
+            RowKind::Action,
+            []() -> std::wstring { return L"打开表单"; },
+            nullptr,
+            []() { open_recover_form(); }
+        });
+        p.rows.push_back({
+            L"重发邮箱验证 Token",
+            L"若注册后未收到激活邮件，可使用当前 config.ini 中的账号与密码请求重发验证 Token\n（同一账号每 24 小时限发一次）。",
+            RowKind::Action,
+            []() -> std::wstring { return g.rpcn_busy ? L"请求中..." : L"重新发送"; },
+            nullptr,
+            []() { start_rpcn_resend_token(); }
+        });
+        p.rows.push_back({
+            L"当前目标服务器",
+            L"点击跳转至 [RPCN 设置] 修改服务器 Host、Port、账号或 Token。",
+            RowKind::Action,
+            []() -> std::wstring {
+                auto h = cfg_get("RPCN", "Host");
+                auto pt = cfg_get("RPCN", "Port", "31313");
+                if (h.empty()) return L"未配置";
+                return oel::util::to_wide(h + ":" + (pt.empty() ? "31313" : pt));
+            },
+            nullptr,
+            []() { g.page = 0; g.sel = 1; g.scroll = 0; }
+        });
+        g.pages.push_back(std::move(p));
+    }
+
+    // ==================== 2. TSS 管理 ====================
     {
         PageDef p{L"TSS 管理", {}};
         p.rows.push_back({
@@ -756,7 +1092,14 @@ void commit_inline_edit() {
     int idx = g.edit_row_abs;
     cancel_inline_edit();
 
-    if (g.page >= 0 && (size_t)g.page < g.pages.size()) {
+    if (g.sub == SubView::RpcnRegister || g.sub == SubView::RpcnRecover) {
+        if (idx >= 0 && (size_t)idx < g.sub_rows.size() && g.sub_rows[(size_t)idx].commit_text) {
+            std::wstring err;
+            if (!g.sub_rows[(size_t)idx].commit_text(val, err)) {
+                show_toast(err.empty() ? L"输入无效" : err, true);
+            }
+        }
+    } else if (g.page >= 0 && (size_t)g.page < g.pages.size()) {
         auto& rows = g.pages[(size_t)g.page].rows;
         if (idx >= 0 && (size_t)idx < rows.size() && rows[(size_t)idx].commit_text) {
             std::wstring err;
@@ -846,9 +1189,11 @@ void paint_subview(Graphics& gr, float s) {
     Font& f_key = *g.fonts.f_key;
     SolidBrush tb_hdr(COL_TEXT_HDR), tb_row(COL_TEXT), tb_sel(COL_TEXT_SEL), tb_ok(COL_GREEN), tb_err(COL_RED), tb_dim(COL_TEXT_DIM);
 
-    std::wstring title = (g.sub == SubView::TssList)
-        ? L"[ TSS 文件列表 (0..14 基础文件 + 可选 Slot 15 覆盖层) ]"
-        : L"[ SHA-256 校验报告 ]";
+    std::wstring title;
+    if (g.sub == SubView::TssList) title = L"[ TSS 文件列表 (0..14 基础文件 + 可选 Slot 15 覆盖层) ]";
+    else if (g.sub == SubView::VerifyReport) title = L"[ SHA-256 校验报告 ]";
+    else if (g.sub == SubView::RpcnRegister) title = L"[ 注册新 RPCN 账号 — 点击或按 Enter 填写表单 ]";
+    else if (g.sub == SubView::RpcnRecover) title = L"[ 找回 / 重置 RPCN 密码 — 步骤 1 获取令牌，步骤 2 重设密码 ]";
 
     gr.DrawString(title.c_str(), -1, &f_hdr, PointF(mx + 14.0f * s, my + 8.0f * s), &tb_hdr);
 
@@ -860,8 +1205,11 @@ void paint_subview(Graphics& gr, float s) {
     Pen div(COL_BORDER_DIM, 1.0f);
     gr.DrawLine(&div, mx, list_y - 2.0f * s, mx + mw, list_y - 2.0f * s);
 
-    int total = (g.sub == SubView::TssList) ? (int)g.tss_items.size() : (int)g.verify_report.files.size();
-    float rh = 28.0f * s;
+    bool is_form = (g.sub == SubView::RpcnRegister || g.sub == SubView::RpcnRecover);
+    int total = (g.sub == SubView::TssList) ? (int)g.tss_items.size()
+              : (g.sub == SubView::VerifyReport) ? (int)g.verify_report.files.size()
+              : (int)g.sub_rows.size();
+    float rh = is_form ? (36.0f * s) : (28.0f * s);
     int vis = std::max(1, (int)((my + mh - list_y - 8.0f * s) / rh));
     g.sub_scroll = std::clamp(g.sub_scroll, 0, std::max(0, total - vis));
     g.sub_sel = std::clamp(g.sub_sel, 0, std::max(0, total - 1));
@@ -869,19 +1217,39 @@ void paint_subview(Graphics& gr, float s) {
     g.sub_row_rects.clear();
     g.sub_visible_indices.clear();
 
+    StringFormat sf_l, sf_c;
+    sf_l.SetAlignment(StringAlignmentNear); sf_l.SetLineAlignment(StringAlignmentCenter);
+    sf_l.SetFormatFlags(StringFormatFlagsNoWrap); sf_l.SetTrimming(StringTrimmingEllipsisCharacter);
+    sf_c.SetAlignment(StringAlignmentCenter); sf_c.SetLineAlignment(StringAlignmentCenter);
+    sf_c.SetFormatFlags(StringFormatFlagsNoWrap); sf_c.SetTrimming(StringTrimmingEllipsisCharacter);
+
     for (int i = 0; i < vis && (g.sub_scroll + i) < total; i++) {
         int idx = g.sub_scroll + i;
         RectF rr(mx + 1.0f, list_y + i * rh, mw - 2.0f, rh);
         g.sub_row_rects.push_back(rr);
         g.sub_visible_indices.push_back(idx);
 
-        if (idx == g.sub_sel) {
+        bool is_sel = (idx == g.sub_sel);
+        if (is_sel) {
             LinearGradientBrush hb(PointF(rr.X, rr.Y), PointF(rr.X, rr.Y + rr.Height), COL_HIGHLIGHT, COL_HIGHLIGHT2);
             gr.FillRectangle(&hb, rr);
         }
-        SolidBrush* tb = (idx == g.sub_sel) ? &tb_sel : &tb_row;
+        SolidBrush* tb = is_sel ? &tb_sel : &tb_row;
 
-        if (g.sub == SubView::TssList) {
+        if (is_form) {
+            const auto& row = g.sub_rows[(size_t)idx];
+            float bsz = 12.0f * s;
+            draw_bullet_icon(gr, rr.X + 16.0f * s, rr.Y + (rr.Height - bsz) * 0.5f, bsz, is_sel ? COL_TEXT_SEL : COL_TEXT);
+            Font& rf = is_sel ? *g.fonts.f_row_b : *g.fonts.f_row;
+            gr.DrawString(row.label.c_str(), -1, &rf,
+                          RectF(rr.X + 38.0f * s, rr.Y, rr.Width * 0.44f - 38.0f * s, rr.Height), &sf_l,
+                          row.kind == RowKind::Action && !is_sel ? &tb_ok : tb);
+            std::wstring val = row.get_value ? row.get_value() : L"";
+            SolidBrush* vc = (row.kind == RowKind::Action) ? (is_sel ? &tb_sel : &tb_ok)
+                           : (val == L"（点击输入）" && !is_sel ? &tb_dim : tb);
+            gr.DrawString(val.c_str(), -1, &rf,
+                          RectF(rr.X + rr.Width * 0.46f, rr.Y, rr.Width * 0.50f, rr.Height), &sf_c, vc);
+        } else if (g.sub == SubView::TssList) {
             const auto& it = g.tss_items[(size_t)idx];
             gr.DrawString(it.name.c_str(), -1, &f_row, PointF(rr.X + 16.0f * s, rr.Y + 4.0f * s), tb);
             gr.DrawString(it.is_overlay ? L"可选覆盖层 (Slot 15)" : L"基础文件", -1, &f_row, PointF(rr.X + mw * 0.42f, rr.Y + 4.0f * s), &tb_dim);
@@ -905,6 +1273,27 @@ void paint_subview(Graphics& gr, float s) {
         SolidBrush sb(Color(180, 120, 170, 215));
         gr.FillRectangle(&sb, mx + mw - 6.0f * s, bar_y, 4.0f * s, bar_h);
     }
+}
+
+void trigger_sub_action(int idx) {
+    if (g.sub != SubView::RpcnRegister && g.sub != SubView::RpcnRecover) return;
+    if (idx < 0 || (size_t)idx >= g.sub_rows.size()) return;
+    auto& row = g.sub_rows[(size_t)idx];
+    if (row.kind == RowKind::Action && row.activate) {
+        row.activate();
+    } else if ((row.kind == RowKind::Text || row.kind == RowKind::Password) && row.commit_text) {
+        RectF tr;
+        for (size_t i = 0; i < g.sub_visible_indices.size(); i++) {
+            if (g.sub_visible_indices[i] == idx) {
+                const auto& rr = g.sub_row_rects[i];
+                tr = RectF(rr.X + rr.Width * 0.48f, rr.Y + 4.0f * g.s, rr.Width * 0.48f, rr.Height - 8.0f * g.s);
+                break;
+            }
+        }
+        std::wstring init = row.get_edit_raw ? row.get_edit_raw() : L"";
+        start_inline_edit(idx, tr, init, row.kind == RowKind::Password);
+    }
+    oel::request_redraw();
 }
 
 void trigger_row_action(int ri) {
@@ -1153,6 +1542,10 @@ void paint(Graphics& gr, int win_w, int win_h) {
         bool use_toast = (!g.toast.empty() && GetTickCount() < g.toast_until);
         if (use_toast) {
             help_txt = g.toast;
+        } else if ((g.sub == SubView::RpcnRegister || g.sub == SubView::RpcnRecover) &&
+                   g.sub_sel >= 0 && (size_t)g.sub_sel < g.sub_rows.size()) {
+            const auto& r = g.sub_rows[(size_t)g.sub_sel];
+            help_txt = r.get_help ? r.get_help() : r.help;
         } else if (g.sub != SubView::None) {
             help_txt = L"按 Esc 或点击右上角「返回」回到设置菜单；可使用滚轮或 ↑↓ 浏览列表。";
         } else if (g.page >= 0 && (size_t)g.page < g.pages.size() && g.sel >= 0 && (size_t)g.sel < g.pages[(size_t)g.page].rows.size()) {
@@ -1234,6 +1627,15 @@ bool on_mouse_down(int x, int y) {
             g.sub = SubView::None;
             oel::request_redraw();
             return true;
+        }
+        if (g.sub == SubView::RpcnRegister || g.sub == SubView::RpcnRecover) {
+            for (size_t i = 0; i < g.sub_row_rects.size(); i++) {
+                if (g.sub_row_rects[i].Contains(fx, fy)) {
+                    g.sub_sel = g.sub_visible_indices[i];
+                    trigger_sub_action(g.sub_sel);
+                    return true;
+                }
+            }
         }
         return true;
     }
@@ -1352,9 +1754,12 @@ bool on_key_down(WPARAM vk) {
         return true;
     }
     if (g.sub != SubView::None) {
-        int total = (g.sub == SubView::TssList) ? (int)g.tss_items.size() : (int)g.verify_report.files.size();
+        int total = (g.sub == SubView::TssList) ? (int)g.tss_items.size()
+                  : (g.sub == SubView::VerifyReport) ? (int)g.verify_report.files.size()
+                  : (int)g.sub_rows.size();
         if (vk == VK_UP) { g.sub_sel = std::max(0, g.sub_sel - 1); if (g.sub_sel < g.sub_scroll) g.sub_scroll = g.sub_sel; }
         else if (vk == VK_DOWN) { g.sub_sel = std::min(std::max(0, total - 1), g.sub_sel + 1); }
+        else if (vk == VK_RETURN) { trigger_sub_action(g.sub_sel); return true; }
         oel::request_redraw();
         return true;
     }
@@ -1422,6 +1827,57 @@ bool on_app_msg(UINT msg, WPARAM wp, LPARAM lp) {
             }
         }
         delete info;
+        return true;
+    }
+    if (msg == WM_APP_RPCN_DONE) {
+        auto* out = reinterpret_cast<RpcnAsyncResult*>(lp);
+        g.rpcn_busy = false;
+        if (out->kind == RpcnOpKind::TestLogin) {
+            g.rpcn_check_badge = out->res.ok ? L"验证通过" : L"验证失败";
+            show_toast(out->res.message, !out->res.ok, 8000);
+        } else if (out->kind == RpcnOpKind::CreateAccount) {
+            if (out->res.ok) {
+                cfg_set("RPCN", "NpId", out->npid);
+                cfg_set("RPCN", "Password", out->password);
+                cfg_set("RPCN", "Token", "");
+                g.reg_pass.clear();
+                g.reg_pass2.clear();
+                g.sub = SubView::None;
+                show_toast(out->res.message, false, 9000);
+                MessageBoxW(g.hwnd, out->res.message.c_str(), L"RPCN 注册成功", MB_OK | MB_ICONINFORMATION);
+            } else {
+                show_toast(out->res.message, true, 7000);
+            }
+        } else if (out->kind == RpcnOpKind::ResendToken) {
+            show_toast(out->res.message, !out->res.ok, 7000);
+            if (out->res.ok) {
+                MessageBoxW(g.hwnd, out->res.message.c_str(), L"已重发验证 Token", MB_OK | MB_ICONINFORMATION);
+            }
+        } else if (out->kind == RpcnOpKind::SendResetToken) {
+            show_toast(out->res.message, !out->res.ok, 8000);
+            if (out->res.ok) {
+                MessageBoxW(g.hwnd, out->res.message.c_str(), L"重置令牌已发送", MB_OK | MB_ICONINFORMATION);
+            }
+        } else if (out->kind == RpcnOpKind::ResetPassword) {
+            if (out->res.ok) {
+                std::string cur_npid = cfg_get("RPCN", "NpId");
+                if (cur_npid.empty() || cur_npid == out->npid) {
+                    cfg_set("RPCN", "NpId", out->npid);
+                    cfg_set("RPCN", "Password", out->password);
+                }
+                g.rec_token.clear();
+                g.rec_pass.clear();
+                g.rec_pass2.clear();
+                g.sub = SubView::None;
+                show_toast(out->res.message, false, 8000);
+                MessageBoxW(g.hwnd, out->res.message.c_str(), L"密码重置成功", MB_OK | MB_ICONINFORMATION);
+            } else {
+                show_toast(out->res.message, true, 7000);
+            }
+        }
+        SecureZeroMemory(out->password.data(), out->password.size());
+        delete out;
+        oel::request_redraw();
         return true;
     }
     if (msg == WM_APP_FW_DONE && wp == 99) {
