@@ -3,6 +3,7 @@
 #include "net_info.hpp"
 #include "resource.h"
 #include "rpcn_account.hpp"
+#include "saves.hpp"
 #include "tss.hpp"
 #include "updater.hpp"
 #include "verify.hpp"
@@ -56,7 +57,7 @@ struct MenuRow {
     std::function<std::wstring()> get_help;
 };
 
-enum class SubView { None, TssList, VerifyReport, RpcnRegister, RpcnRecover };
+enum class SubView { None, TssList, VerifyReport, RpcnRegister, RpcnRecover, SaveFields, SaveBackups };
 
 enum class RpcnOpKind { TestLogin, CreateAccount, ResendToken, SendResetToken, ResetPassword };
 
@@ -162,6 +163,19 @@ struct HudState {
     std::wstring rec_pass;
     std::wstring rec_pass2;
 
+    // Saves state (loaded lazily when visiting 存档工具 page)
+    bool saves_loaded = false;
+    std::wstring save_dir;
+    bool has_s2 = false, has_s3 = false, has_s4 = false;
+    oel::saves::SaveSlot s2, s3, s4;
+    std::vector<oel::saves::FieldDef> save_fields;
+    std::vector<uint32_t> save_vals;
+    std::vector<bool> save_val_loaded;
+    std::vector<int> filtered_field_indices;
+    std::wstring field_filter;
+    std::vector<oel::saves::BackupEntry> backups;
+    int staged_restore_count = 0;
+
     // Subview modal
     SubView sub = SubView::None;
     int sub_sel = 0;
@@ -177,6 +191,7 @@ struct HudState {
     RectF rc_status_panel;
     RectF rc_sub_panel;
     RectF rc_sub_close;
+    RectF rc_sub_search;
     std::vector<RectF> row_rects;
     std::vector<RectF> row_left_arrows;
     std::vector<RectF> row_right_arrows;
@@ -271,6 +286,94 @@ void refresh_cached_status() {
     reload_cfg_cache();
     refresh_tss_cache();
     g.adapters_loaded = false;
+    g.saves_loaded = false;
+}
+
+void rebuild_field_filter() {
+    g.filtered_field_indices.clear();
+    std::wstring kw = oel::util::to_lower_w(oel::util::trim_w(g.field_filter));
+    for (size_t i = 0; i < g.save_fields.size(); i++) {
+        if (kw.empty() ||
+            oel::util::to_lower_w(g.save_fields[i].label).find(kw) != std::wstring::npos ||
+            oel::util::to_lower_w(oel::util::to_wide(g.save_fields[i].key)).find(kw) != std::wstring::npos) {
+            g.filtered_field_indices.push_back((int)i);
+        }
+    }
+}
+
+void load_saves_data() {
+    g.saves_loaded = true;
+    std::wstring npid = oel::util::to_wide(cfg_get("RPCN", "NpId"));
+    if (!g.settings->save_editor_folder.empty() && oel::util::safe_is_dir(g.settings->save_editor_folder)) {
+        g.save_dir = g.settings->save_editor_folder;
+    } else {
+        fs::path detected = oel::saves::detect_account_dir(g.settings->tus_root(), npid);
+        g.save_dir = detected.wstring();
+    }
+
+    g.save_fields = oel::saves::load_fields(true);
+    g.save_vals.assign(g.save_fields.size(), 0);
+    g.save_val_loaded.assign(g.save_fields.size(), false);
+    g.has_s2 = g.has_s3 = g.has_s4 = false;
+    g.staged_restore_count = 0;
+
+    if (!g.save_dir.empty()) {
+        std::wstring err;
+        auto p2 = oel::saves::latest_slot_path(g.save_dir, 2);
+        auto p3 = oel::saves::latest_slot_path(g.save_dir, 3);
+        auto p4 = oel::saves::latest_slot_path(g.save_dir, 4);
+        if (!p2.empty()) g.has_s2 = g.s2.load(2, p2, g.save_dir, err);
+        if (!p3.empty()) g.has_s3 = g.s3.load(3, p3, g.save_dir, err);
+        if (!p4.empty()) g.has_s4 = g.s4.load(4, p4, g.save_dir, err);
+        g.staged_restore_count = oel::saves::count_staged_restores(g.save_dir);
+    }
+
+    for (size_t i = 0; i < g.save_fields.size(); i++) {
+        const auto& f = g.save_fields[i];
+        bool has = (f.slot == 2 && g.has_s2) || (f.slot == 3 && g.has_s3) || (f.slot == 4 && g.has_s4);
+        if (has) {
+            const auto& sl = (f.slot == 2) ? g.s2 : (f.slot == 3 ? g.s3 : g.s4);
+            g.save_vals[i] = sl.get_field(f);
+            g.save_val_loaded[i] = true;
+        }
+    }
+    rebuild_field_filter();
+    g.backups = oel::saves::list_backups(g.settings->tus_root());
+}
+
+void ensure_saves_loaded_for_page() {
+    if (g.page == 3 && !g.saves_loaded) load_saves_data();
+}
+
+void run_unlock(int kind) {
+    if (!g.saves_loaded) load_saves_data();
+    if (g.save_dir.empty()) { show_toast(L"未找到玩家存档目录（请先联机产生 TUS 备份或手动选择目录）", true); return; }
+    auto p3 = oel::saves::latest_slot_path(g.save_dir, 3);
+    if (p3.empty()) { show_toast(L"未找到 Slot 3 存档备份", true); return; }
+    oel::saves::SaveSlot s3;
+    std::wstring err;
+    if (!s3.load(3, p3, g.save_dir, err)) { show_toast(err, true); return; }
+
+    auto run_set = [&](bool apply) {
+        oel::saves::UnlockResult tot;
+        auto add = [&](const oel::saves::UnlockResult& r) { tot.granted += r.granted; tot.skipped += r.skipped; };
+        if (kind == 0) add(oel::saves::apply_aircraft(s3.data, apply));
+        if (kind == 1 || kind == 5) add(oel::saves::apply_list(s3.data, oel::unlock_data::SKIN_BUF_OFFSET, oel::unlock_data::SKIN_BUF_SLOTS, oel::unlock_data::SKIN_IDS, oel::unlock_data::SKIN_IDS_COUNT, apply));
+        if (kind == 2 || kind == 5) add(oel::saves::apply_list(s3.data, oel::unlock_data::EMBLEM_BUF_OFFSET, oel::unlock_data::EMBLEM_BUF_SLOTS, oel::unlock_data::EMBLEM_IDS, oel::unlock_data::EMBLEM_IDS_COUNT, apply));
+        if (kind == 3 || kind == 5) add(oel::saves::apply_list(s3.data, oel::unlock_data::NICKNAME_BUF_OFFSET, oel::unlock_data::NICKNAME_BUF_SLOTS, oel::unlock_data::NICKNAME_IDS, oel::unlock_data::NICKNAME_IDS_COUNT, apply));
+        if (kind == 4 || kind == 5) add(oel::saves::apply_list(s3.data, oel::unlock_data::RADIO_BUF_OFFSET, oel::unlock_data::RADIO_BUF_SLOTS, oel::unlock_data::RADIO_IDS, oel::unlock_data::RADIO_IDS_COUNT, apply));
+        return tot;
+    };
+    auto prev = run_set(false);
+    if (prev.granted == 0) { show_toast(L"该组内容已全部拥有"); return; }
+    std::wstring q = L"将解锁 " + std::to_wstring(prev.granted) + L" 项（跳过已拥有 " + std::to_wstring(prev.skipped) + L" 项）\n"
+                     L"修改将写入 00000000000000000003.tdt.restore（原备份保留），下次联机进入游戏生效。\n\n是否继续？";
+    if (MessageBoxW(g.hwnd, q.c_str(), L"确认解锁", MB_OKCANCEL | MB_ICONQUESTION) != IDOK) return;
+    oel::saves::ensure_unlock_snapshot(g.save_dir, p3, "hud-launcher");
+    run_set(true);
+    if (!s3.save_and_stage(err)) { show_toast(err, true); return; }
+    load_saves_data();
+    show_toast(L"解锁已暂存至 00000000000000000003.tdt.restore（下次联机启动生效）");
 }
 
 void refresh_fw_async() {
@@ -831,7 +934,202 @@ void build_pages() {
         g.pages.push_back(std::move(p));
     }
 
-    // ==================== 2. 启动器与工具 ====================
+    // ==================== 3. 存档工具 ====================
+    {
+        PageDef p{L"存档工具", {}};
+        p.rows.push_back({
+            L"当前玩家存档目录",
+            L"自动定位 game.exe 同级 tus\\<RPCN账号>（兼容 RPCS3 布局）；点击可手动选择玩家目录。",
+            RowKind::Action,
+            []() -> std::wstring {
+                if (g.save_dir.empty()) return L"未找到";
+                return fs::path(g.save_dir).filename().wstring();
+            },
+            nullptr,
+            []() {
+                fs::path init = !g.save_dir.empty() ? fs::path(g.save_dir) : g.settings->tus_root();
+                auto d = oel::util::browse_folder(g.hwnd, L"选择玩家存档目录（包含 backups\\）", init.wstring());
+                if (!d.empty()) {
+                    g.settings->save_editor_folder = d;
+                    g.settings->save();
+                    load_saves_data();
+                    show_toast(L"已加载存档目录：" + d);
+                }
+            },
+            nullptr, nullptr,
+            []() -> std::wstring {
+                if (g.save_dir.empty()) {
+                    return L"未检测到存档目录。联机保存一次后游戏会自动在 tus\\<账号>\\backups\\ 生成备份。\n当前 TUS 根：" +
+                           g.settings->tus_root().wstring();
+                }
+                return L"修改均写入 <账号>\\<槽位>.tdt.restore（原 backups\\ 文件保持不变），下次联机启动生效。\n当前目录：" + g.save_dir;
+            }
+        });
+        p.rows.push_back({
+            L"可扩展字段编辑器 (save_fields.ini)",
+            L"展开全部可编辑字段（支持搜索与 479+ 字段大表滚动）；修改后自动重算 CRC-32/BZIP2 并暂存 .tdt.restore。",
+            RowKind::Action,
+            []() -> std::wstring { return std::to_wstring(g.save_fields.size()) + L" 项"; },
+            nullptr,
+            []() { load_saves_data(); g.sub = SubView::SaveFields; g.sub_sel = 0; g.sub_scroll = 0; }
+        });
+        p.rows.push_back({
+            L"编辑 save_fields.ini",
+            L"打开启动器同目录的 save_fields.ini（免编译扩展任意 Slot 2/3/4 字段）。",
+            RowKind::Action,
+            []() -> std::wstring { return L"打开文件"; },
+            nullptr,
+            []() {
+                fs::path fp = oel::saves::fields_config_path();
+                if (!oel::util::safe_is_file(fp)) oel::saves::write_default_fields_ini(fp);
+                oel::util::shell_open(fp.wstring());
+            }
+        });
+        p.rows.push_back({
+            L"重置 Penalty Rank → 0",
+            L"将 Slot 4 惩罚等级清零并暂存 00000000000000000004.tdt.restore。",
+            RowKind::Action,
+            []() -> std::wstring { return g.has_s4 ? std::to_wstring(g.s4.get_u32_at(0x0040)) : L"--"; },
+            nullptr,
+            []() {
+                if (!g.has_s4) { show_toast(L"未加载 Slot 4 存档备份", true); return; }
+                g.s4.set_u32_at(0x0040, 0);
+                std::wstring e;
+                if (g.s4.save_and_stage(e)) { load_saves_data(); show_toast(L"Penalty Rank 已清零并暂存 .tdt.restore"); }
+                else show_toast(e, true);
+            }
+        });
+        p.rows.push_back({
+            L"恢复 Co-Op 匹配率 → 1550",
+            L"将 Slot 3 合作匹配率恢复至解锁 HARD 合作任务所需的 1550。",
+            RowKind::Action,
+            []() -> std::wstring { return g.has_s3 ? std::to_wstring(g.s3.get_coop_rate()) : L"--"; },
+            nullptr,
+            []() {
+                if (!g.has_s3) { show_toast(L"未加载 Slot 3 存档备份", true); return; }
+                g.s3.set_coop_rate(oel::saves::COOP_RATE_FLOOR);
+                std::wstring e;
+                if (g.s3.save_and_stage(e)) { load_saves_data(); show_toast(L"Co-Op 匹配率已设为 1550 并暂存 .tdt.restore"); }
+                else show_toast(e, true);
+            }
+        });
+        p.rows.push_back({
+            L"解锁活动机体 (Slot 3)",
+            L"解锁 10 架往期活动限定机体（首次自动创建 .before-unlocks.json 回滚快照）。",
+            RowKind::Action,
+            []() -> std::wstring { return L"执行"; },
+            nullptr,
+            []() { run_unlock(0); }
+        });
+        p.rows.push_back({
+            L"解锁全部自定义 (Slot 3)",
+            L"一键解锁全部涂装、徽章、昵称与无线电语音（首次自动创建回滚快照）。",
+            RowKind::Action,
+            []() -> std::wstring { return L"执行"; },
+            nullptr,
+            []() { run_unlock(5); }
+        });
+        p.rows.push_back({
+            L"回滚所有解锁",
+            L"将首次解锁前保存的 .before-unlocks.json 快照暂存为 Slot 3 .tdt.restore。",
+            RowKind::Action,
+            []() -> std::wstring { return L"回滚"; },
+            nullptr,
+            []() {
+                auto snap = oel::saves::read_unlock_snapshot(g.save_dir);
+                if (snap.empty() || !oel::util::safe_is_file(snap)) { show_toast(L"未找到解锁前快照", true); return; }
+                if (MessageBoxW(g.hwnd, L"确定回滚到首次解锁前的快照吗？", L"确认回滚", MB_YESNO | MB_ICONWARNING) == IDYES) {
+                    bool ok = false;
+                    auto d = oel::util::read_file_bytes(snap, &ok);
+                    if (ok && oel::util::write_file_atomic(fs::path(g.save_dir) / L"00000000000000000003.tdt.restore", d.data(), d.size())) {
+                        load_saves_data();
+                        show_toast(L"已暂存解锁前快照 (00000000000000000003.tdt.restore)");
+                    } else show_toast(L"写入回滚快照失败", true);
+                }
+            }
+        });
+        p.rows.push_back({
+            L"TUS 备份列表与恢复",
+            L"浏览 tus\\<账号>\\backups\\ 下的全部自动备份，点击即复制为对应槽位的 .tdt.restore。",
+            RowKind::Action,
+            []() -> std::wstring { return std::to_wstring(g.backups.size()) + L" 份备份"; },
+            nullptr,
+            []() { load_saves_data(); g.sub = SubView::SaveBackups; g.sub_sel = 0; g.sub_scroll = 0; }
+        });
+        p.rows.push_back({
+            L"清除待恢复暂存 (.tdt.restore)",
+            L"取消当前目录下所有尚未被游戏读取消耗的 .tdt.restore 哨兵文件。",
+            RowKind::Action,
+            []() -> std::wstring {
+                return g.staged_restore_count > 0
+                    ? (L"已暂存 " + std::to_wstring(g.staged_restore_count) + L" 个")
+                    : L"无暂存";
+            },
+            nullptr,
+            []() {
+                if (g.save_dir.empty() || g.staged_restore_count == 0) { show_toast(L"当前没有待恢复的 .tdt.restore 文件"); return; }
+                int n = oel::saves::clear_staged_restores(g.save_dir);
+                load_saves_data();
+                show_toast(L"已清除 " + std::to_wstring(n) + L" 个待恢复暂存文件");
+            }
+        });
+        p.rows.push_back({
+            L"新游戏覆盖 (New Game Override)",
+            L"为当前账号的所有槽位写入 0 字节 .tdt.restore 空哨兵，下次联机读取将视为空存档重新开局。",
+            RowKind::Action,
+            []() -> std::wstring { return L"执行"; },
+            nullptr,
+            []() {
+                std::wstring npid = oel::util::to_wide(cfg_get("RPCN", "NpId"));
+                if (npid.empty() && g.save_dir.empty()) { show_toast(L"请先设置 [RPCN] NpId 或选择玩家存档目录", true); return; }
+                std::wstring target_lbl = !g.save_dir.empty() ? g.save_dir : (g.settings->tus_root() / npid).wstring();
+                if (MessageBoxW(g.hwnd, (L"将在以下目录写入 0 字节空哨兵（会触发重新开局，请确认已有备份）：\n" + target_lbl + L"\n\n是否继续？").c_str(),
+                                L"新游戏覆盖", MB_YESNO | MB_ICONWARNING) == IDYES) {
+                    int n = oel::saves::stage_new_game(g.settings->tus_root(), npid, g.save_dir);
+                    load_saves_data();
+                    show_toast(L"已写入 " + std::to_wstring(n) + L" 个空哨兵槽位");
+                }
+            }
+        });
+        p.rows.push_back({
+            L"自定义 TUS 根目录",
+            L"默认使用 game.exe 同级 tus\\；如需读取 RPCS3 备份也可指向外部 tus 目录。",
+            RowKind::Action,
+            []() -> std::wstring {
+                return g.settings->save_tus_root.empty() ? L"默认 (游戏\\tus)" : fs::path(g.settings->save_tus_root).filename().wstring();
+            },
+            nullptr,
+            []() {
+                auto d = oel::util::browse_folder(g.hwnd, L"选择 TUS 根目录", g.settings->tus_root().wstring());
+                if (!d.empty()) {
+                    g.settings->save_tus_root = d;
+                    g.settings->save_editor_folder.clear();
+                    g.settings->save();
+                    load_saves_data();
+                    show_toast(L"已更新 TUS 根目录");
+                }
+            },
+            nullptr, nullptr,
+            []() -> std::wstring {
+                return L"默认 game.exe 同级 tus\\（留空即使用默认）。\n当前 TUS 根：" + g.settings->tus_root().wstring();
+            }
+        });
+        p.rows.push_back({
+            L"打开存档目录",
+            L"在资源管理器中打开当前玩家存档目录（或 tus 根目录）。",
+            RowKind::Action,
+            []() -> std::wstring { return L"打开"; },
+            nullptr,
+            []() {
+                fs::path target = !g.save_dir.empty() ? fs::path(g.save_dir) : g.settings->tus_root();
+                if (!oel::util::safe_is_dir(target)) { std::error_code ec; fs::create_directories(target, ec); }
+                oel::util::shell_open(target.wstring());
+            }
+        });
+        g.pages.push_back(std::move(p));
+    }
+
+    // ==================== 4. 启动器与工具 ====================
     {
         PageDef p{L"启动器与工具", {}};
         p.rows.push_back({
@@ -1087,12 +1385,37 @@ void start_inline_edit(int row_abs, const RectF& target_rc, const std::wstring& 
 }
 
 void commit_inline_edit() {
-    if (!g.edit_ctrl || g.edit_row_abs < 0) return;
+    if (!g.edit_ctrl || g.edit_row_abs == -1) return;
     std::wstring val = oel::util::get_win_text(g.edit_ctrl);
     int idx = g.edit_row_abs;
     cancel_inline_edit();
 
-    if (g.sub == SubView::RpcnRegister || g.sub == SubView::RpcnRecover) {
+    if (g.sub == SubView::SaveFields) {
+        if (idx == -2) {
+            g.field_filter = val;
+            rebuild_field_filter();
+            g.sub_sel = 0; g.sub_scroll = 0;
+        } else if (idx >= 0 && (size_t)idx < g.save_fields.size() && g.save_val_loaded[(size_t)idx]) {
+            const auto& f = g.save_fields[(size_t)idx];
+            try {
+                uint32_t uv = std::min((uint32_t)std::stoul(oel::util::trim_w(val)), f.max_val);
+                g.save_vals[(size_t)idx] = uv;
+                if (f.slot == 2 && g.has_s2) g.s2.set_field(f, uv);
+                if (f.slot == 3 && g.has_s3) g.s3.set_field(f, uv);
+                if (f.slot == 4 && g.has_s4) g.s4.set_field(f, uv);
+                std::wstring e;
+                bool ok = (f.slot == 2 && g.has_s2) ? g.s2.save_and_stage(e)
+                        : (f.slot == 3 && g.has_s3) ? g.s3.save_and_stage(e)
+                        : (f.slot == 4 && g.has_s4) ? g.s4.save_and_stage(e) : false;
+                if (ok) {
+                    g.staged_restore_count = oel::saves::count_staged_restores(g.save_dir);
+                    show_toast(L"已写入并暂存 .tdt.restore：" + f.label + L" = " + std::to_wstring(uv));
+                } else show_toast(e, true);
+            } catch (...) {
+                show_toast(L"请输入有效的非负整数", true);
+            }
+        }
+    } else if (g.sub == SubView::RpcnRegister || g.sub == SubView::RpcnRecover) {
         if (idx >= 0 && (size_t)idx < g.sub_rows.size() && g.sub_rows[(size_t)idx].commit_text) {
             std::wstring err;
             if (!g.sub_rows[(size_t)idx].commit_text(val, err)) {
@@ -1194,12 +1517,27 @@ void paint_subview(Graphics& gr, float s) {
     else if (g.sub == SubView::VerifyReport) title = L"[ SHA-256 校验报告 ]";
     else if (g.sub == SubView::RpcnRegister) title = L"[ 注册新 RPCN 账号 — 点击或按 Enter 填写表单 ]";
     else if (g.sub == SubView::RpcnRecover) title = L"[ 找回 / 重置 RPCN 密码 — 步骤 1 获取令牌，步骤 2 重设密码 ]";
+    else if (g.sub == SubView::SaveFields) title = L"[ 存档字段编辑器 — 共 " + std::to_wstring(g.filtered_field_indices.size()) + L" 项 ]";
+    else if (g.sub == SubView::SaveBackups) title = L"[ TUS 自动备份列表 — 点击或按 Enter 复制为 .tdt.restore ]";
 
     gr.DrawString(title.c_str(), -1, &f_hdr, PointF(mx + 14.0f * s, my + 8.0f * s), &tb_hdr);
 
     g.rc_sub_close = RectF(mx + mw - 102.0f * s, my + 7.0f * s, 90.0f * s, 24.0f * s);
     draw_keycap(gr, f_key, RectF(g.rc_sub_close.X, g.rc_sub_close.Y + 1.0f * s, 38.0f * s, 22.0f * s), L"Esc");
     gr.DrawString(L"返回", -1, &f_row, PointF(g.rc_sub_close.X + 44.0f * s, g.rc_sub_close.Y + 2.0f * s), &tb_hdr);
+
+    if (g.sub == SubView::SaveFields) {
+        g.rc_sub_search = RectF(mx + mw - 360.0f * s, my + 6.0f * s, 240.0f * s, 25.0f * s);
+        SolidBrush sbg(Color(235, 8, 16, 28));
+        gr.FillRectangle(&sbg, g.rc_sub_search);
+        Pen sbd(COL_BORDER, 1.0f);
+        gr.DrawRectangle(&sbd, g.rc_sub_search);
+        std::wstring st = g.field_filter.empty() ? L"点击搜索字段..." : (L"筛选：" + g.field_filter);
+        gr.DrawString(st.c_str(), -1, &f_row, PointF(g.rc_sub_search.X + 8.0f * s, g.rc_sub_search.Y + 3.0f * s),
+                      g.field_filter.empty() ? &tb_dim : &tb_sel);
+    } else {
+        g.rc_sub_search = RectF(0, 0, 0, 0);
+    }
 
     float list_y = my + 38.0f * s;
     Pen div(COL_BORDER_DIM, 1.0f);
@@ -1208,6 +1546,8 @@ void paint_subview(Graphics& gr, float s) {
     bool is_form = (g.sub == SubView::RpcnRegister || g.sub == SubView::RpcnRecover);
     int total = (g.sub == SubView::TssList) ? (int)g.tss_items.size()
               : (g.sub == SubView::VerifyReport) ? (int)g.verify_report.files.size()
+              : (g.sub == SubView::SaveFields) ? (int)g.filtered_field_indices.size()
+              : (g.sub == SubView::SaveBackups) ? (int)g.backups.size()
               : (int)g.sub_rows.size();
     float rh = is_form ? (36.0f * s) : (28.0f * s);
     int vis = std::max(1, (int)((my + mh - list_y - 8.0f * s) / rh));
@@ -1263,6 +1603,23 @@ void paint_subview(Graphics& gr, float s) {
             gr.DrawString(fr.status.c_str(), -1, &f_row, PointF(rr.X + mw * 0.47f, rr.Y + 4.0f * s), fr.ok ? &tb_ok : &tb_err);
             std::wstring hx = oel::util::to_wide(fr.sha256.size() > 24 ? fr.sha256.substr(0, 24) + "..." : fr.sha256);
             gr.DrawString(hx.c_str(), -1, &f_row, PointF(rr.X + mw * 0.63f, rr.Y + 4.0f * s), &tb_dim);
+        } else if (g.sub == SubView::SaveFields) {
+            int fi = g.filtered_field_indices[(size_t)idx];
+            const auto& f = g.save_fields[(size_t)fi];
+            wchar_t slotb[16], offb[32];
+            swprintf_s(slotb, L"S%d", f.slot);
+            swprintf_s(offb, L"0x%04zX", f.offset);
+            gr.DrawString(slotb, -1, &f_row, PointF(rr.X + 14.0f * s, rr.Y + 4.0f * s), &tb_dim);
+            gr.DrawString(f.label.c_str(), -1, &f_row, PointF(rr.X + 60.0f * s, rr.Y + 4.0f * s), tb);
+            gr.DrawString(f.fmt_name().c_str(), -1, &f_row, PointF(rr.X + mw * 0.54f, rr.Y + 4.0f * s), &tb_dim);
+            gr.DrawString(offb, -1, &f_row, PointF(rr.X + mw * 0.63f, rr.Y + 4.0f * s), &tb_dim);
+            std::wstring vs = g.save_val_loaded[(size_t)fi] ? std::to_wstring(g.save_vals[(size_t)fi]) : L"--";
+            StringFormat sf_r; sf_r.SetAlignment(StringAlignmentFar); sf_r.SetLineAlignment(StringAlignmentCenter);
+            gr.DrawString(vs.c_str(), -1, &f_row, RectF(rr.X + mw * 0.72f, rr.Y, mw * 0.25f, rr.Height), &sf_r, tb);
+        } else if (g.sub == SubView::SaveBackups) {
+            const auto& b = g.backups[(size_t)idx];
+            std::wstring info = b.account + L"   |   " + b.date + L"  " + b.time_s + L"   |   " + b.slot + L"   |   " + std::to_wstring(b.size_kb) + L" KB";
+            gr.DrawString(info.c_str(), -1, &f_row, PointF(rr.X + 16.0f * s, rr.Y + 4.0f * s), tb);
         }
     }
 
@@ -1276,6 +1633,36 @@ void paint_subview(Graphics& gr, float s) {
 }
 
 void trigger_sub_action(int idx) {
+    if (g.sub == SubView::SaveFields) {
+        if (idx < 0 || (size_t)idx >= g.filtered_field_indices.size()) return;
+        int fi = g.filtered_field_indices[(size_t)idx];
+        if (!g.save_val_loaded[(size_t)fi]) { show_toast(L"未加载对应 Slot 的存档备份", true); return; }
+        RectF tr;
+        for (size_t i = 0; i < g.sub_visible_indices.size(); i++) {
+            if (g.sub_visible_indices[i] == idx) {
+                const auto& rr = g.sub_row_rects[i];
+                tr = RectF(rr.X + rr.Width * 0.72f, rr.Y + 2.0f * g.s, rr.Width * 0.25f, rr.Height - 4.0f * g.s);
+                break;
+            }
+        }
+        start_inline_edit(fi, tr, std::to_wstring(g.save_vals[(size_t)fi]), false);
+        oel::request_redraw();
+        return;
+    }
+    if (g.sub == SubView::SaveBackups) {
+        if (idx < 0 || (size_t)idx >= g.backups.size()) return;
+        const auto& b = g.backups[(size_t)idx];
+        bool ok = false;
+        auto data = oel::util::read_file_bytes(b.file_path, &ok);
+        if (ok && oel::util::write_file_atomic(b.slot_dir / (b.slot + L".tdt.restore"), data.data(), data.size())) {
+            load_saves_data();
+            show_toast(L"已复制为恢复哨兵：" + b.account + L" / " + b.date + L" " + b.time_s);
+        } else {
+            show_toast(L"暂存备份失败", true);
+        }
+        oel::request_redraw();
+        return;
+    }
     if (g.sub != SubView::RpcnRegister && g.sub != SubView::RpcnRecover) return;
     if (idx < 0 || (size_t)idx >= g.sub_rows.size()) return;
     auto& row = g.sub_rows[(size_t)idx];
@@ -1349,6 +1736,7 @@ void open(int page) {
     g.sel = 0;
     g.scroll = 0;
     refresh_cached_status();
+    ensure_saves_loaded_for_page();
     oel::request_redraw();
 }
 
@@ -1542,6 +1930,10 @@ void paint(Graphics& gr, int win_w, int win_h) {
         bool use_toast = (!g.toast.empty() && GetTickCount() < g.toast_until);
         if (use_toast) {
             help_txt = g.toast;
+        } else if (g.sub == SubView::SaveFields) {
+            help_txt = L"点击或按 Enter 编辑数值并自动重算 CRC-32/BZIP2 写入 .tdt.restore（原备份保留）；\n点击右上角搜索框可按名称快速筛选全部字段。";
+        } else if (g.sub == SubView::SaveBackups) {
+            help_txt = L"选择任意自动备份后点击或按 Enter，即复制为对应账号目录下的 <槽位>.tdt.restore（下次联机生效）。";
         } else if ((g.sub == SubView::RpcnRegister || g.sub == SubView::RpcnRecover) &&
                    g.sub_sel >= 0 && (size_t)g.sub_sel < g.sub_rows.size()) {
             const auto& r = g.sub_rows[(size_t)g.sub_sel];
@@ -1628,7 +2020,12 @@ bool on_mouse_down(int x, int y) {
             oel::request_redraw();
             return true;
         }
-        if (g.sub == SubView::RpcnRegister || g.sub == SubView::RpcnRecover) {
+        if (g.sub == SubView::SaveFields && g.rc_sub_search.Contains(fx, fy)) {
+            start_inline_edit(-2, g.rc_sub_search, g.field_filter, false);
+            return true;
+        }
+        if (g.sub == SubView::RpcnRegister || g.sub == SubView::RpcnRecover ||
+            g.sub == SubView::SaveFields || g.sub == SubView::SaveBackups) {
             for (size_t i = 0; i < g.sub_row_rects.size(); i++) {
                 if (g.sub_row_rects[i].Contains(fx, fy)) {
                     g.sub_sel = g.sub_visible_indices[i];
@@ -1644,12 +2041,14 @@ bool on_mouse_down(int x, int y) {
     if (g.rc_prev_page.Contains(fx, fy)) {
         g.page = (g.page + (int)g.pages.size() - 1) % (int)g.pages.size();
         g.sel = 0; g.scroll = 0;
+        ensure_saves_loaded_for_page();
         oel::request_redraw();
         return true;
     }
     if (g.rc_next_page.Contains(fx, fy)) {
         g.page = (g.page + 1) % (int)g.pages.size();
         g.sel = 0; g.scroll = 0;
+        ensure_saves_loaded_for_page();
         oel::request_redraw();
         return true;
     }
@@ -1660,6 +2059,7 @@ bool on_mouse_down(int x, int y) {
         RectF pr(dot_x + 4.0f * g.s, dot_y + 6.0f * g.s + i * 32.0f * g.s, 160.0f * g.s, 28.0f * g.s);
         if (pr.Contains(fx, fy)) {
             g.page = i; g.sel = 0; g.scroll = 0;
+            ensure_saves_loaded_for_page();
             oel::request_redraw();
             return true;
         }
@@ -1709,6 +2109,7 @@ bool on_mouse_wheel(int x, int y, int delta) {
         int pdir = (delta > 0) ? -1 : 1;
         g.page = (g.page + pdir + (int)g.pages.size()) % (int)g.pages.size();
         g.sel = 0; g.scroll = 0;
+        ensure_saves_loaded_for_page();
         oel::request_redraw();
         return true;
     }
@@ -1756,6 +2157,8 @@ bool on_key_down(WPARAM vk) {
     if (g.sub != SubView::None) {
         int total = (g.sub == SubView::TssList) ? (int)g.tss_items.size()
                   : (g.sub == SubView::VerifyReport) ? (int)g.verify_report.files.size()
+                  : (g.sub == SubView::SaveFields) ? (int)g.filtered_field_indices.size()
+                  : (g.sub == SubView::SaveBackups) ? (int)g.backups.size()
                   : (int)g.sub_rows.size();
         if (vk == VK_UP) { g.sub_sel = std::max(0, g.sub_sel - 1); if (g.sub_sel < g.sub_scroll) g.sub_scroll = g.sub_sel; }
         else if (vk == VK_DOWN) { g.sub_sel = std::min(std::max(0, total - 1), g.sub_sel + 1); }
@@ -1768,9 +2171,11 @@ bool on_key_down(WPARAM vk) {
     if (vk == 'Q' || vk == VK_PRIOR) {
         g.page = (g.page + (int)g.pages.size() - 1) % (int)g.pages.size();
         g.sel = 0; g.scroll = 0;
+        ensure_saves_loaded_for_page();
     } else if (vk == 'E' || vk == VK_NEXT) {
         g.page = (g.page + 1) % (int)g.pages.size();
         g.sel = 0; g.scroll = 0;
+        ensure_saves_loaded_for_page();
     } else if (vk == VK_UP) {
         g.sel = (g.sel + (int)rows.size() - 1) % (int)rows.size();
         if (g.sel < g.scroll) g.scroll = g.sel;

@@ -143,11 +143,13 @@ public:
 
 struct LauncherSettings {
     std::wstring game_dir;
+    std::wstring save_tus_root;
+    std::wstring save_editor_folder;
     bool offline_mode = false;
     int window_scale_pct = 60; // 40..90, default 60% of monitor resolution
     std::wstring update_channel = L"main";
 
-    static inline const wchar_t* VERSION = L"1.1.0-native";
+    static inline const wchar_t* VERSION = L"1.2.0-native";
     static inline const wchar_t* COMM_ID = L"NPWR04428_00";
 
     static fs::path file_path() {
@@ -195,6 +197,11 @@ struct LauncherSettings {
         return fs::path(game_dir) / L"game" / L"tss";
     }
 
+    fs::path tus_root() const {
+        if (!save_tus_root.empty()) return fs::path(save_tus_root);
+        return fs::path(game_dir) / L"tus";
+    }
+
     void load() {
         if (game_dir.empty()) game_dir = detect_default_game_dir();
         IniFile ini(file_path());
@@ -214,6 +221,8 @@ struct LauncherSettings {
             try { return std::stoi(v); } catch (...) { return def; }
         };
         game_dir = getw("Paths", "GameDir", game_dir);
+        save_tus_root = util::to_wide(ini.get("Paths", "SaveTusRoot"));
+        save_editor_folder = util::to_wide(ini.get("Paths", "SaveEditorFolder"));
         offline_mode = getb("Launch", "OfflineMode", offline_mode);
         window_scale_pct = std::clamp(geti("UI", "WindowScalePct", window_scale_pct), 40, 90);
         update_channel = getw("Misc", "UpdateChannel", update_channel);
@@ -223,6 +232,8 @@ struct LauncherSettings {
         IniFile ini;
         ini.path = file_path();
         ini.set("Paths", "GameDir", util::to_utf8(game_dir));
+        ini.set("Paths", "SaveTusRoot", util::to_utf8(save_tus_root));
+        ini.set("Paths", "SaveEditorFolder", util::to_utf8(save_editor_folder));
         ini.set("Launch", "OfflineMode", offline_mode ? "1" : "0");
         ini.set("UI", "WindowScalePct", std::to_string(window_scale_pct));
         ini.set("Misc", "UpdateChannel", util::to_utf8(update_channel));

@@ -197,14 +197,22 @@ inline std::vector<FieldDef> load_fields(bool create_if_missing = true) {
     return out.empty() ? default_fields() : out;
 }
 
+inline std::wstring slot_20d(int slot) {
+    wchar_t buf[32];
+    swprintf_s(buf, L"%020d", slot);
+    return buf;
+}
+
 class SaveSlot {
 public:
     int slot_num = 0;
-    fs::path path;
+    fs::path path;      // source file loaded (staged .tdt.restore or backups\*.tdt)
+    fs::path save_dir;  // player account directory (e.g. <game_dir>\tus\<npid>)
+    bool from_staged = false;
     SlotMeta meta{};
     std::vector<uint8_t> data;
 
-    bool load(int slot, const fs::path& p, std::wstring& err) {
+    bool load(int slot, const fs::path& p, const fs::path& account_dir, std::wstring& err) {
         if (!get_slot_meta(slot, meta)) { err = L"未知槽位"; return false; }
         bool ok = false;
         data = util::read_file_bytes(p, &ok);
@@ -216,6 +224,8 @@ public:
         }
         slot_num = slot;
         path = p;
+        save_dir = account_dir;
+        from_staged = util::iequals_w(p.extension().wstring(), L".restore");
         return true;
     }
 
@@ -255,6 +265,8 @@ public:
         return crc32_bzip2(data.data() + meta.data_zone, data.size() - meta.data_zone) == read_u32_be(data, 0x08);
     }
 
+    // Recalculate CRC-32/BZIP2 and write ONLY to <save_dir>\<20-digit-slot>.tdt.restore,
+    // preserving original backups in backups\ untouched (matches ACI-CN-Recomp TUS restore spec).
     bool save_and_stage(std::wstring& err) {
         for (size_t i = 0; i < meta.entry_count; i++) {
             size_t e = 0x18 + i * 12;
@@ -265,14 +277,18 @@ public:
         }
         write_u32_be(data, 0x08, crc32_bzip2(data.data() + meta.data_zone, data.size() - meta.data_zone));
         if (!verify_crc()) { err = L"CRC 校验失败"; return false; }
-        if (!util::write_file_atomic(path, data.data(), data.size())) { err = L"写入文件失败"; return false; }
 
-        std::wstring stem = path.stem().wstring();
-        size_t us = stem.rfind(L'_');
-        if (us != std::wstring::npos && path.parent_path().filename() == L"backups") {
-            fs::path sentinel = path.parent_path().parent_path() / (stem.substr(us + 1) + L".tdt.restore");
-            util::write_file_atomic(sentinel, data.data(), data.size());
+        fs::path target_dir = save_dir;
+        if (target_dir.empty()) {
+            target_dir = (path.parent_path().filename() == L"backups") ? path.parent_path().parent_path() : path.parent_path();
         }
+        fs::path sentinel = target_dir / (slot_20d(slot_num) + L".tdt.restore");
+        if (!util::write_file_atomic(sentinel, data.data(), data.size())) {
+            err = L"写入 .tdt.restore 失败";
+            return false;
+        }
+        path = sentinel;
+        from_staged = true;
         return true;
     }
 };
@@ -372,13 +388,50 @@ inline void ensure_unlock_snapshot(const fs::path& save_dir, const fs::path& slo
     util::write_file_text_atomic(marker, json);
 }
 
-inline fs::path latest_slot_path(const fs::path& save_dir, const std::wstring& slot20d) {
+// Detect player save directory matching ACI-CN-Recomp layout (<tus_root>\<npid>),
+// with graceful fallback to RPCS3 layout (<tus_root>\NPWR04428_00\<npid>).
+inline fs::path detect_account_dir(const fs::path& tus_root, const std::wstring& npid) {
+    if (!npid.empty()) {
+        fs::path direct = tus_root / npid;
+        if (util::safe_is_dir(direct)) return direct;
+        fs::path legacy = tus_root / L"NPWR04428_00" / npid;
+        if (util::safe_is_dir(legacy)) return legacy;
+    }
+    std::error_code ec;
+    if (util::safe_is_dir(tus_root)) {
+        for (const auto& e : fs::directory_iterator(tus_root, ec)) {
+            if (!e.is_directory(ec)) continue;
+            if (util::iequals_w(e.path().filename().wstring(), L"NPWR04428_00")) continue;
+            if (util::safe_is_dir(e.path() / L"backups")) return e.path();
+        }
+        fs::path comm = tus_root / L"NPWR04428_00";
+        if (util::safe_is_dir(comm)) {
+            for (const auto& e : fs::directory_iterator(comm, ec)) {
+                if (e.is_directory(ec)) return e.path();
+            }
+        }
+    }
+    return {};
+}
+
+// Prefer an already-staged non-empty <slot>.tdt.restore (so chained edits accumulate cleanly),
+// otherwise pick the newest backup in backups\ (excluding .before-unlocks.json snapshot).
+inline fs::path latest_slot_path(const fs::path& save_dir, int slot_num) {
+    SlotMeta m{};
+    if (!get_slot_meta(slot_num, m)) return {};
+    std::wstring s20 = slot_20d(slot_num);
+
+    fs::path staged = save_dir / (s20 + L".tdt.restore");
+    std::error_code ec;
+    if (fs::is_regular_file(staged, ec) && fs::file_size(staged, ec) == m.file_size) {
+        return staged;
+    }
+
     fs::path backups = save_dir / L"backups";
     if (!util::safe_is_dir(backups)) return {};
     std::wstring snap = util::to_lower_w(read_unlock_snapshot(save_dir));
-    std::wstring suffix = L"_" + slot20d + L".tdt";
+    std::wstring suffix = L"_" + s20 + L".tdt";
     std::vector<fs::path> found;
-    std::error_code ec;
     for (const auto& e : fs::directory_iterator(backups, ec)) {
         if (!e.is_regular_file(ec)) continue;
         std::wstring nm = e.path().filename().wstring();
@@ -392,8 +445,34 @@ inline fs::path latest_slot_path(const fs::path& save_dir, const std::wstring& s
     return found.back();
 }
 
+inline int count_staged_restores(const fs::path& save_dir) {
+    if (!util::safe_is_dir(save_dir)) return 0;
+    int n = 0;
+    std::error_code ec;
+    for (const auto& e : fs::directory_iterator(save_dir, ec)) {
+        if (!e.is_regular_file(ec)) continue;
+        std::wstring nm = e.path().filename().wstring();
+        if (nm.size() > 12 && util::iequals_w(nm.substr(nm.size() - 12), L".tdt.restore")) n++;
+    }
+    return n;
+}
+
+inline int clear_staged_restores(const fs::path& save_dir) {
+    if (!util::safe_is_dir(save_dir)) return 0;
+    int n = 0;
+    std::error_code ec;
+    for (const auto& e : fs::directory_iterator(save_dir, ec)) {
+        if (!e.is_regular_file(ec)) continue;
+        std::wstring nm = e.path().filename().wstring();
+        if (nm.size() > 12 && util::iequals_w(nm.substr(nm.size() - 12), L".tdt.restore")) {
+            if (fs::remove(e.path(), ec)) n++;
+        }
+    }
+    return n;
+}
+
 struct BackupEntry {
-    std::wstring date, time_s, slot;
+    std::wstring account, date, time_s, slot;
     uint64_t size_kb = 0;
     fs::path file_path, slot_dir;
 };
@@ -414,17 +493,26 @@ inline std::vector<BackupEntry> list_backups(const fs::path& tus_root) {
         std::wstring date = stem.size() >= 10 ? stem.substr(0, 10) : L"";
         std::wstring tm_s = stem.size() >= 17 ? (stem.substr(11, 2) + L":" + stem.substr(13, 2) + L":" + stem.substr(15, 2)) : L"";
         uint64_t kb = std::max<uint64_t>(1, ((uint64_t)e.file_size(ec) + 1023) / 1024);
-        out.push_back({date, tm_s, slot, kb, e.path(), e.path().parent_path().parent_path()});
+        fs::path sdir = e.path().parent_path().parent_path();
+        std::wstring acct = sdir.filename().wstring();
+        out.push_back({acct, date, tm_s, slot, kb, e.path(), sdir});
     }
     std::sort(out.begin(), out.end(), [](const BackupEntry& a, const BackupEntry& b) {
-        return a.file_path > b.file_path;
+        return a.file_path.filename() > b.file_path.filename();
     });
     return out;
 }
 
-inline int stage_new_game(const fs::path& tus_root, const std::wstring& npid) {
-    if (npid.empty()) return 0;
-    fs::path slot_dir = tus_root / L"NPWR04428_00" / npid;
+// Writes 0-byte <slot>.tdt.restore sentinels in <tus_root>\<npid> (ACI-CN-Recomp layout)
+// or in an explicit target_dir if provided.
+inline int stage_new_game(const fs::path& tus_root, const std::wstring& npid, const fs::path& explicit_dir = {}) {
+    fs::path slot_dir = explicit_dir;
+    if (slot_dir.empty()) {
+        if (npid.empty()) return 0;
+        fs::path legacy = tus_root / L"NPWR04428_00" / npid;
+        fs::path direct = tus_root / npid;
+        slot_dir = (!util::safe_is_dir(direct) && util::safe_is_dir(legacy)) ? legacy : direct;
+    }
     std::error_code ec;
     fs::create_directories(slot_dir, ec);
     std::set<std::wstring> slots;

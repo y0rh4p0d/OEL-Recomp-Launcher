@@ -11,8 +11,8 @@
   - **RPCN 设置**：配置 `[RPCN]`（Host、Port、UDP 3658 绑定网卡、NpId、Password、Token、CertSha256）、`[GameServer]`（Url、UseSystemProxy），支持临时离线模式（仅在启动游戏期间置空 Host/Url，退出后自动恢复），保留 `config.ini` 原有注释与未知节。游戏内画面、音频、手柄与 VR 设置直接由游戏内 **F4 菜单** 管理。
   - **RPCN 账户**（原生 Windows Schannel TLS 1.2 + `PBKDF2-HMAC-SHA3-256`，协议 v34，与 `ACI-CN-Recomp` 及 RPCS3 RPCN 完全兼容，无需额外 DLL）：支持当前账号 **登录检查**（验证通过后自动 `Terminate` 释放会话）、**新账号注册**、**找回 / 重置密码**（两步式邮箱重置令牌）以及 **重发邮箱验证 Token**；共享 `<游戏目录>\rpcn-trust` 证书指纹信任库。
   - **TSS 管理**：本地查看 `NPWR04428_00-0..14.tss` 与可选 Slot 15 覆盖层状态、手动从本地目录导入 TSS、导入/移除 Slot 15 覆盖层、设置/重置 `[Game] TssDir`；重编译版直接使用游戏自带 TSS，启动游戏时不做自动复制或下载。
+  - **存档工具**（已适配上游 `ACI-CN-Recomp` 的 `tus\<RPCN账号>\backups\` 布局与单次 `.tdt.restore` 恢复机制，同时兼容 RPCS3 布局）：支持自动识别当前账号存档目录、可扩展 `save_fields.ini` 字段编辑器（CRC-32/BZIP2 校验、搜索与大表滚动）、Penalty Rank 清零、Co-Op 匹配率恢复至 1550、活动机体与自定义项解锁及 `.before-unlocks.json` 快照回滚、TUS 自动备份列表与一键恢复、清除待恢复暂存以及新游戏覆盖（0 字节空哨兵）；所有修改均写入 `<账号>\<槽位>.tdt.restore` 而不覆盖原备份文件。
   - **启动器与工具**：自由配置游戏目录、游戏资源文件夹（`game` / `UsrDir` / `Eboot`）、实时调整主页窗口缩放比例（40%–90%）、原生 Windows `BCrypt` SHA-256 文件校验（内嵌 `NPUB31347` 2.11 清单）、Windows 防火墙预检与一键放行 `game.exe`、上游版本更新检查及快捷打开目录/配置/日志。
-  - *注：存档相关底层模块保留于源码中，当前因重编译版尚无本地存档，已在界面中隐藏。*
 
 ## 编译方法
 
